@@ -2,6 +2,7 @@ package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.exception.*;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -47,6 +48,14 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Map<String, Object>> handlePoolExhausted(SandboxPoolExhaustedException ex) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
                 "error", "SANDBOX_POOL_EXHAUSTED",
+                "message", ex.getMessage()
+        ));
+    }
+
+    @ExceptionHandler(CallNotPermittedException.class)
+    public ResponseEntity<Map<String, Object>> handleCircuitOpen(CallNotPermittedException ex) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
+                "error", "CIRCUIT_BREAKER_OPEN",
                 "message", ex.getMessage()
         ));
     }

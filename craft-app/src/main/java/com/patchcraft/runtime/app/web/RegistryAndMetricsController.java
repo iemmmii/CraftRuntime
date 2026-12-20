@@ -3,6 +3,8 @@ package com.patchcraft.runtime.app.web;
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
+import com.patchcraft.runtime.orchestrator.service.SystemAnalyticsSnapshot;
+import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.registry.McpRegistryEntity;
 import com.patchcraft.runtime.registry.McpRegistryService;
 import com.patchcraft.runtime.sandbox.SandboxPoolMetrics;
@@ -18,15 +20,18 @@ public class RegistryAndMetricsController {
     private final McpRegistryService registryService;
     private final WarmSandboxPool sandboxPool;
     private final WebhookOutboxService outboxService;
+    private final TaskOrchestrationService orchestrationService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
             WarmSandboxPool sandboxPool,
-            WebhookOutboxService outboxService
+            WebhookOutboxService outboxService,
+            TaskOrchestrationService orchestrationService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
         this.outboxService = outboxService;
+        this.orchestrationService = orchestrationService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -53,5 +58,15 @@ public class RegistryAndMetricsController {
             }
         });
         return outboxService.listRecent();
+    }
+
+    @GetMapping("/api/system/analytics")
+    public SystemAnalyticsSnapshot systemAnalytics() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect system analytics");
+            }
+        });
+        return orchestrationService.getSystemAnalytics();
     }
 }

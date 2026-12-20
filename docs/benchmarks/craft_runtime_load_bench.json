@@ -1,0 +1,46 @@
+{
+  "timestamp": "2026-12-20T10:34:35.617591+00:00",
+  "scenario_a_task_warm_pool": {
+    "requests": 120,
+    "concurrency": 12,
+    "errors": 0,
+    "qps": 428.6,
+    "p50_ms": 11.15,
+    "p95_ms": 16.4,
+    "p99_ms": 18.38,
+    "warm_pool_hit_rate_pct": 100.0,
+    "leaked_containers": 0
+  },
+  "scenario_b_event_idempotent_storm": {
+    "requests": 600,
+    "unique_events": 400,
+    "duplicate_redeliveries": 200,
+    "concurrency": 16,
+    "errors": 0,
+    "qps": 747.6,
+    "p50_ms": 17.27,
+    "p95_ms": 30.44,
+    "p99_ms": 141.24,
+    "stored_rows": 400
+  },
+  "scenario_c_llm_proxy_atomic_tokens": {
+    "requests": 200,
+    "concurrency": 16,
+    "errors": 0,
+    "qps": 206.4,
+    "p50_ms": 27.11,
+    "p95_ms": 638.84,
+    "p99_ms": 654.95,
+    "expected_tokens": 100000,
+    "recorded_tokens": 100000
+  },
+  "scenario_d_budget_guard_402": {
+    "statuses": [
+      200,
+      200,
+      402,
+      402
+    ],
+    "exact_cutoff": true
+  }
+}

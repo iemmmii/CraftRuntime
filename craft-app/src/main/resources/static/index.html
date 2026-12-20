@@ -105,17 +105,21 @@
     let selectedTaskId = null;
 
     async function refreshAll() {
-      const [pool, tasks, approvals, mcps, outbox] = await Promise.all([
+      const [pool, tasks, approvals, mcps, outbox, analytics] = await Promise.all([
         fetch('/api/system/sandbox-pool').then(r => r.json()),
         fetch('/api/tasks').then(r => r.json()),
         fetch('/api/approvals/pending').then(r => r.json()),
         fetch('/api/registry/mcp').then(r => r.json()),
-        fetch('/api/system/outbox').then(r => r.ok ? r.json() : [])
+        fetch('/api/system/outbox').then(r => r.ok ? r.json() : []),
+        fetch('/api/system/analytics').then(r => r.ok ? r.json() : null)
       ]);
 
+      const extraKpi = analytics
+        ? ` | Tasks: <strong>${analytics.totalTasks}</strong> | Events: <strong>${analytics.totalEvents}</strong> | Tokens: <strong>${analytics.totalTokensUsed.toLocaleString()}</strong>`
+        : '';
       document.getElementById('poolMetrics').innerHTML =
         `Warm Idle: <strong>${pool.warmIdleCount}</strong> | Active: <strong>${pool.activeLeaseCount}/${pool.maxTotal}</strong> | ` +
-        `Warm Hits: <strong>${pool.warmPoolHits}</strong> | Cold Starts: <strong>${pool.coldStarts}</strong> | Reaped: <strong>${pool.totalReaped}</strong>`;
+        `Warm Hits: <strong>${pool.warmPoolHits}</strong> | Cold Starts: <strong>${pool.coldStarts}</strong> | Reaped: <strong>${pool.totalReaped}</strong>${extraKpi}`;
 
       document.getElementById('taskList').innerHTML = tasks.map(t => {
         const pct = Math.min(100, Math.round((t.tokenUsed / Math.max(1, t.tokenBudget)) * 100));

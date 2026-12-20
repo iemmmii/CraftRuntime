@@ -13,23 +13,31 @@ import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.ApprovalRequestEntity;
+import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.repository.AgentCheckpointRepository;
 import com.patchcraft.runtime.orchestrator.repository.AgentEventRepository;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.repository.ApprovalRequestRepository;
+import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import com.patchcraft.runtime.orchestrator.sse.SseEventBroadcaster;
 import com.patchcraft.runtime.orchestrator.state.TaskStateMachine;
 import com.patchcraft.runtime.sandbox.SandboxLease;
 import com.patchcraft.runtime.sandbox.WarmSandboxPool;
+import org.springframework.dao.ConcurrencyFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -41,11 +49,14 @@ public class TaskOrchestrationService {
     private final AgentEventRepository eventRepo;
     private final AgentCheckpointRepository checkpointRepo;
     private final ApprovalRequestRepository approvalRepo;
+    private final WebhookOutboxRepository outboxRepo;
     private final WarmSandboxPool sandboxPool;
     private final CommandDispatcher commandDispatcher;
     private final SseEventBroadcaster sseBroadcaster;
     private final WebhookOutboxService webhookOutboxService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate requiresNewTx;
+    private final TransactionTemplate readOnlyTx;
     private final String defaultProxyBaseUrl;
     private final String defaultPrimaryModel;
     private final String defaultFastModel;
@@ -56,11 +67,13 @@ public class TaskOrchestrationService {
             AgentEventRepository eventRepo,
             AgentCheckpointRepository checkpointRepo,
             ApprovalRequestRepository approvalRepo,
+            WebhookOutboxRepository outboxRepo,
             WarmSandboxPool sandboxPool,
             CommandDispatcher commandDispatcher,
             SseEventBroadcaster sseBroadcaster,
             WebhookOutboxService webhookOutboxService,
             ObjectMapper objectMapper,
+            PlatformTransactionManager txManager,
             @Value("${craft.llm-gateway.public-base-url:http://localhost:8080/v1}") String defaultProxyBaseUrl,
             @Value("${craft.llm-gateway.primary-model:deepseek/deepseek-chat}") String defaultPrimaryModel,
             @Value("${craft.llm-gateway.fast-model:deepseek/deepseek-chat}") String defaultFastModel
@@ -69,11 +82,17 @@ public class TaskOrchestrationService {
         this.eventRepo = eventRepo;
         this.checkpointRepo = checkpointRepo;
         this.approvalRepo = approvalRepo;
+        this.outboxRepo = outboxRepo;
         this.sandboxPool = sandboxPool;
         this.commandDispatcher = commandDispatcher;
         this.sseBroadcaster = sseBroadcaster;
         this.webhookOutboxService = webhookOutboxService;
         this.objectMapper = objectMapper;
+        this.requiresNewTx = new TransactionTemplate(txManager);
+        this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.readOnlyTx = new TransactionTemplate(txManager);
+        this.readOnlyTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.readOnlyTx.setReadOnly(true);
         this.defaultProxyBaseUrl = defaultProxyBaseUrl;
         this.defaultPrimaryModel = defaultPrimaryModel;
         this.defaultFastModel = defaultFastModel;
@@ -144,14 +163,49 @@ public class TaskOrchestrationService {
     }
 
     /**
-     * Idempotent Event Sourcing ingestion: deduplicates by (task_id, seq_id), advances state machine,
-     * opens HITL approval requests, releases sandbox on terminal events, and broadcasts via SSE.
+     * Race-proof idempotent Event Sourcing ingestion:
+     * - Executes persistence inside PROPAGATION_REQUIRES_NEW so concurrent duplicate `(task_id, seq_id)`
+     *   DataIntegrityViolationException or @Version optimistic lock conflicts roll back cleanly and
+     *   recover without poisoning the transaction or routing benign duplicates to DLQ.
+     * - Broadcasts via SSE ONLY after the DB transaction has committed.
      */
-    @Transactional
     public AgentEventEntity ingestEvent(AgentEvent event) {
+        final int maxAttempts = 6;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                IngestOutcome outcome = requiresNewTx.execute(status -> persistEventInTx(event));
+                if (outcome != null && outcome.newlyPersisted()) {
+                    sseBroadcaster.broadcast(outcome.entity());
+                }
+                return outcome != null ? outcome.entity() : null;
+            } catch (DataIntegrityViolationException dupEx) {
+                Optional<AgentEventEntity> winner = readOnlyTx.execute(
+                        status -> eventRepo.findByTaskIdAndSeqId(event.taskId(), event.seqId()));
+                if (winner != null && winner.isPresent()) {
+                    return winner.get();
+                }
+                throw dupEx;
+            } catch (ConcurrencyFailureException concEx) {
+                if (attempt == maxAttempts) {
+                    throw concEx;
+                }
+                try {
+                    Thread.sleep(10L * attempt);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw concEx;
+                }
+            }
+        }
+        throw new CraftRuntimeException("Failed to ingest event after retries: " + event.taskId() + "#" + event.seqId());
+    }
+
+    private record IngestOutcome(AgentEventEntity entity, boolean newlyPersisted) {}
+
+    private IngestOutcome persistEventInTx(AgentEvent event) {
         Optional<AgentEventEntity> existing = eventRepo.findByTaskIdAndSeqId(event.taskId(), event.seqId());
         if (existing.isPresent()) {
-            return existing.get();
+            return new IngestOutcome(existing.get(), false);
         }
 
         AgentTaskEntity task = requireTask(event.taskId());
@@ -164,27 +218,27 @@ public class TaskOrchestrationService {
         entity.setTraceId(event.traceId());
         entity.setPayloadJson(toJson(event));
         entity.setCreatedAt(event.timestamp() != null ? event.timestamp() : Instant.now());
-        AgentEventEntity saved = eventRepo.save(entity);
-
-        if (event.seqId() > task.getLastSeqId()) {
-            task.setLastSeqId(event.seqId());
-        }
+        AgentEventEntity saved = eventRepo.saveAndFlush(entity);
 
         Map<String, Object> payload = event.payload() != null ? event.payload() : Map.of();
+        boolean requiresEntitySave = false;
         switch (event.eventType()) {
             case TASK_STARTED -> {
                 if (task.getStatus() == TaskStatus.RESUMING || task.getStatus() == TaskStatus.ALLOCATING) {
                     transition(task, TaskStatus.RUNNING);
+                    requiresEntitySave = true;
                 }
             }
             case CHECKPOINT_SAVED -> {
                 Object ckptId = payload.get("checkpoint_id");
                 if (ckptId != null) {
                     task.setLatestCheckpointId(ckptId.toString());
+                    requiresEntitySave = true;
                 }
             }
             case APPROVAL_REQUIRED -> {
                 transition(task, TaskStatus.WAITING_APPROVAL);
+                requiresEntitySave = true;
                 String approvalId = String.valueOf(payload.getOrDefault("approval_id", "appr_" + UUID.randomUUID().toString().substring(0, 8)));
                 if (!approvalRepo.existsById(approvalId)) {
                     ApprovalRequestEntity req = new ApprovalRequestEntity();
@@ -202,6 +256,7 @@ public class TaskOrchestrationService {
             case TASK_FINISHED -> {
                 applyMetricsFromPayload(task, payload);
                 transition(task, TaskStatus.COMPLETED);
+                requiresEntitySave = true;
                 releaseTaskSandbox(task, true);
                 webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FINISHED.name(), payload);
             }
@@ -209,18 +264,25 @@ public class TaskOrchestrationService {
                 applyMetricsFromPayload(task, payload);
                 if (!task.getStatus().isTerminal()) {
                     transition(task, TaskStatus.FAILED);
+                    requiresEntitySave = true;
                 }
                 releaseTaskSandbox(task, false);
                 webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FAILED.name(), payload);
             }
             default -> {
-                // THOUGHT / TOOL_CALL / TOOL_RESULT / CONTEXT_COMPACTED / DOOM_LOOP_DETECTED / SUBAGENT_*
+                // High-frequency telemetry events advance last_seq_id atomically without bumping @Version
             }
         }
 
-        taskRepo.save(task);
-        sseBroadcaster.broadcast(saved);
-        return saved;
+        if (requiresEntitySave) {
+            if (event.seqId() > task.getLastSeqId()) {
+                task.setLastSeqId(event.seqId());
+            }
+            taskRepo.saveAndFlush(task);
+        } else {
+            taskRepo.advanceLastSeqId(task.getTaskId(), event.seqId(), clock.instant());
+        }
+        return new IngestOutcome(saved, true);
     }
 
     @Transactional
@@ -492,11 +554,36 @@ public class TaskOrchestrationService {
 
     @Transactional
     public void recordTokenUsage(String taskId, long additionalTokens, double additionalCostUsd) {
-        taskRepo.findById(taskId).ifPresent(task -> {
-            task.setTokenUsed(task.getTokenUsed() + Math.max(0, additionalTokens));
-            task.setCostUsd(task.getCostUsd() + Math.max(0.0, additionalCostUsd));
-            taskRepo.save(task);
-        });
+        if (taskId == null || taskId.isBlank()) {
+            return;
+        }
+        taskRepo.incrementTokenUsage(
+                taskId,
+                Math.max(0L, additionalTokens),
+                Math.max(0.0, additionalCostUsd),
+                clock.instant()
+        );
+    }
+
+    @Transactional(readOnly = true)
+    public SystemAnalyticsSnapshot getSystemAnalytics() {
+        Map<String, Long> tasksByStatus = new LinkedHashMap<>();
+        for (TaskStatus st : TaskStatus.values()) {
+            tasksByStatus.put(st.name(), taskRepo.countByStatus(st));
+        }
+        Map<String, Long> outboxByStatus = new LinkedHashMap<>();
+        for (WebhookOutboxStatus st : WebhookOutboxStatus.values()) {
+            outboxByStatus.put(st.name(), outboxRepo.countByStatus(st));
+        }
+        return new SystemAnalyticsSnapshot(
+                taskRepo.count(),
+                tasksByStatus,
+                eventRepo.count(),
+                taskRepo.sumTotalTokensUsed(),
+                taskRepo.sumTotalCostUsd(),
+                outboxByStatus,
+                sandboxPool.metrics()
+        );
     }
 
     private void transition(AgentTaskEntity task, TaskStatus target) {

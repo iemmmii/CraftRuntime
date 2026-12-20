@@ -3,11 +3,49 @@ package com.patchcraft.runtime.orchestrator.repository;
 import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
 import java.util.List;
 
 public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, String> {
     List<AgentTaskEntity> findByTenantIdOrderByCreatedAtDesc(String tenantId);
 
     List<AgentTaskEntity> findByStatusOrderByCreatedAtAsc(TaskStatus status);
+
+    long countByStatus(TaskStatus status);
+
+    @Query("SELECT COALESCE(SUM(t.tokenUsed), 0) FROM AgentTaskEntity t")
+    long sumTotalTokensUsed();
+
+    @Query("SELECT COALESCE(SUM(t.costUsd), 0.0) FROM AgentTaskEntity t")
+    double sumTotalCostUsd();
+
+    /**
+     * Atomic row-level token & cost accumulation eliminating read-modify-write lost updates
+     * and avoiding @Version optimistic lock contention during parallel subagent LLM calls.
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE AgentTaskEntity t SET t.tokenUsed = t.tokenUsed + :deltaTokens, " +
+            "t.costUsd = t.costUsd + :deltaCost, t.updatedAt = :updatedAt WHERE t.taskId = :taskId")
+    int incrementTokenUsage(
+            @Param("taskId") String taskId,
+            @Param("deltaTokens") long deltaTokens,
+            @Param("deltaCost") double deltaCost,
+            @Param("updatedAt") Instant updatedAt
+    );
+
+    /**
+     * Atomic monotonic last_seq_id advancement for high-frequency telemetry events without bumping @Version.
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE AgentTaskEntity t SET t.lastSeqId = CASE WHEN :seqId > t.lastSeqId THEN :seqId ELSE t.lastSeqId END, " +
+            "t.updatedAt = :updatedAt WHERE t.taskId = :taskId")
+    int advanceLastSeqId(
+            @Param("taskId") String taskId,
+            @Param("seqId") long seqId,
+            @Param("updatedAt") Instant updatedAt
+    );
 }
