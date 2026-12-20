@@ -72,6 +72,15 @@ public class GlobalExceptionHandler {
         ));
     }
 
+    @ExceptionHandler(TenantSuspendedException.class)
+    public ResponseEntity<Map<String, Object>> handleTenantSuspended(TenantSuspendedException ex) {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                "error", "TENANT_SUSPENDED",
+                "message", ex.getMessage(),
+                "tenant_id", ex.getTenantId()
+        ));
+    }
+
     @ExceptionHandler(TenantContext.TenantAccessDeniedException.class)
     public ResponseEntity<Map<String, Object>> handleForbidden(TenantContext.TenantAccessDeniedException ex) {
         return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(

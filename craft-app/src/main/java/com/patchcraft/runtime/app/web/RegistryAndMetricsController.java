@@ -9,6 +9,7 @@ import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.SystemAnalyticsSnapshot;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import com.patchcraft.runtime.orchestrator.service.TenantUsageSnapshot;
 import com.patchcraft.runtime.registry.McpRegistryEntity;
 import com.patchcraft.runtime.registry.McpRegistryService;
@@ -31,6 +32,7 @@ public class RegistryAndMetricsController {
     private final AuditLogService auditLogService;
     private final LlmGatewayService gatewayService;
     private final DrainStateManager drainStateManager;
+    private final TenantPolicyService tenantPolicyService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -39,7 +41,8 @@ public class RegistryAndMetricsController {
             TaskOrchestrationService orchestrationService,
             AuditLogService auditLogService,
             LlmGatewayService gatewayService,
-            DrainStateManager drainStateManager
+            DrainStateManager drainStateManager,
+            TenantPolicyService tenantPolicyService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -48,6 +51,7 @@ public class RegistryAndMetricsController {
         this.auditLogService = auditLogService;
         this.gatewayService = gatewayService;
         this.drainStateManager = drainStateManager;
+        this.tenantPolicyService = tenantPolicyService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -186,5 +190,63 @@ public class RegistryAndMetricsController {
         );
         auditLogService.record("system", TenantContext.currentActor(), "DRAIN_STATE_CHANGED", "node", res);
         return res;
+    }
+
+    @PutMapping("/api/system/tenants/{tenantId}/policy")
+    public TenantPolicyService.EffectiveTenantPolicy upsertTenantPolicy(
+            @PathVariable String tenantId,
+            @RequestBody TenantPolicyService.UpsertPolicyCommand cmd
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to update tenant governance policy");
+            }
+        });
+        TenantPolicyService.EffectiveTenantPolicy updated = tenantPolicyService.upsertPolicy(tenantId, cmd);
+        auditLogService.record(
+                tenantId,
+                TenantContext.currentActor(),
+                "TENANT_POLICY_UPDATED",
+                tenantId,
+                Map.of(
+                        "plan_tier", updated.planTier(),
+                        "enabled", updated.enabled(),
+                        "max_active_tasks", updated.maxActiveTasks(),
+                        "monthly_budget_usd", updated.monthlyBudgetUsd()
+                )
+        );
+        return updated;
+    }
+
+    @GetMapping("/api/system/tenants/{tenantId}/policy")
+    public TenantPolicyService.EffectiveTenantPolicy getTenantPolicy(@PathVariable String tenantId) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect tenant governance policy");
+            }
+        });
+        return tenantPolicyService.getEffectivePolicy(tenantId);
+    }
+
+    @GetMapping("/api/system/tenants/policies")
+    public List<TenantPolicyService.EffectiveTenantPolicy> listTenantPolicies() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to list tenant governance policies");
+            }
+        });
+        return tenantPolicyService.listCustomPolicies();
+    }
+
+    @DeleteMapping("/api/system/tenants/{tenantId}/policy")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteTenantPolicy(@PathVariable String tenantId) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to delete tenant governance policy");
+            }
+        });
+        tenantPolicyService.deletePolicy(tenantId);
+        auditLogService.record(tenantId, TenantContext.currentActor(), "TENANT_POLICY_DELETED", tenantId, Map.of());
     }
 }

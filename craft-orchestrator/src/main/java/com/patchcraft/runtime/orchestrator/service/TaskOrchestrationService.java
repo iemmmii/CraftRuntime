@@ -7,8 +7,10 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.beans.factory.annotation.Value;
 import com.patchcraft.runtime.common.contract.*;
+import com.patchcraft.runtime.common.exception.BudgetExceededException;
 import com.patchcraft.runtime.common.exception.CraftRuntimeException;
 import com.patchcraft.runtime.common.exception.RateLimitExceededException;
+import com.patchcraft.runtime.common.exception.TenantSuspendedException;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
 import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
@@ -72,6 +74,7 @@ public class TaskOrchestrationService {
     private final CommandDispatcher commandDispatcher;
     private final SseEventBroadcaster sseBroadcaster;
     private final WebhookOutboxService webhookOutboxService;
+    private final TenantPolicyService tenantPolicyService;
     private final ObjectMapper objectMapper;
     private final ApplicationEventPublisher eventPublisher;
     private final TransactionTemplate requiresNewTx;
@@ -93,6 +96,7 @@ public class TaskOrchestrationService {
             CommandDispatcher commandDispatcher,
             SseEventBroadcaster sseBroadcaster,
             WebhookOutboxService webhookOutboxService,
+            TenantPolicyService tenantPolicyService,
             ObjectMapper objectMapper,
             ApplicationEventPublisher eventPublisher,
             PlatformTransactionManager txManager,
@@ -111,6 +115,7 @@ public class TaskOrchestrationService {
         this.commandDispatcher = commandDispatcher;
         this.sseBroadcaster = sseBroadcaster;
         this.webhookOutboxService = webhookOutboxService;
+        this.tenantPolicyService = tenantPolicyService;
         this.objectMapper = objectMapper;
         this.eventPublisher = eventPublisher;
         this.requiresNewTx = new TransactionTemplate(txManager);
@@ -127,6 +132,7 @@ public class TaskOrchestrationService {
 
     public void setMaxActiveTasksPerTenant(int maxActiveTasksPerTenant) {
         this.maxActiveTasksPerTenant = Math.max(1, maxActiveTasksPerTenant);
+        this.tenantPolicyService.setDefaultMaxActiveTasks(this.maxActiveTasksPerTenant);
     }
 
     public int getMaxActiveTasksPerTenant() {
@@ -195,11 +201,13 @@ public class TaskOrchestrationService {
         }
 
         String taskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        long effectiveBudget = tokenBudget != null && tokenBudget > 0 ? tokenBudget : 120_000L;
+        String resolvedPrimaryModel = primaryModel != null ? primaryModel : defaultPrimaryModel;
+        long[] effectiveBudgetHolder = new long[1];
         AgentTaskEntity claimed;
         try {
             claimed = requiresNewTx.execute(status -> {
-                enforceTenantConcurrencyQuota(tenantId);
+                long approvedBudget = enforceTenantGovernance(tenantId, tokenBudget, resolvedPrimaryModel);
+                effectiveBudgetHolder[0] = approvedBudget;
                 AgentTaskEntity t = new AgentTaskEntity();
                 t.setTaskId(taskId);
                 t.setTenantId(tenantId);
@@ -208,7 +216,7 @@ public class TaskOrchestrationService {
                 t.setIdempotencyKey(cleanIdem);
                 t.setProblemStatement(problemStatement);
                 t.setStatus(TaskStatus.PENDING);
-                t.setTokenBudget(effectiveBudget);
+                t.setTokenBudget(approvedBudget);
                 return taskRepo.saveAndFlush(t);
             });
         } catch (DataIntegrityViolationException dupEx) {
@@ -239,10 +247,11 @@ public class TaskOrchestrationService {
             return taskRepo.saveAndFlush(t);
         });
 
+        long effectiveBudget = effectiveBudgetHolder[0] > 0 ? effectiveBudgetHolder[0] : 120_000L;
         LlmConfig llmConfig = new LlmConfig(
                 llmProxyBaseUrl != null ? llmProxyBaseUrl : defaultProxyBaseUrl,
                 "internal-scoped-token",
-                primaryModel != null ? primaryModel : defaultPrimaryModel,
+                resolvedPrimaryModel,
                 defaultFastModel
         );
         TaskCommand cmd = TaskCommand.start(
@@ -502,7 +511,7 @@ public class TaskOrchestrationService {
 
         AgentTaskEntity prepared = requiresNewTx.execute(status -> {
             AgentTaskEntity sourceTask = requireTask(sourceTaskId);
-            enforceTenantConcurrencyQuota(sourceTask.getTenantId());
+            enforceTenantGovernance(sourceTask.getTenantId(), null, defaultPrimaryModel);
             AgentCheckpointEntity sourceCkpt = loadCheckpoint(sourceTaskId, checkpointId)
                     .orElseThrow(() -> new CraftRuntimeException("Checkpoint not found: " + checkpointId));
 
@@ -789,30 +798,68 @@ public class TaskOrchestrationService {
     }
 
     @Transactional(readOnly = true)
+    public double getTenantCumulativeCostUsd(String tenantId) {
+        return taskRepo.sumCostUsdByTenantId(tenantId);
+    }
+
+    @Transactional(readOnly = true)
     public TenantUsageSnapshot getTenantUsage(String tenantId) {
+        TenantPolicyService.EffectiveTenantPolicy policy = tenantPolicyService.getEffectivePolicy(tenantId);
         Map<String, Long> tasksByStatus = new LinkedHashMap<>();
         for (TaskStatus st : TaskStatus.values()) {
             tasksByStatus.put(st.name(), taskRepo.countByTenantIdAndStatus(tenantId, st));
         }
         return new TenantUsageSnapshot(
                 tenantId,
+                policy.planTier(),
+                policy.enabled(),
                 taskRepo.countByTenantId(tenantId),
                 taskRepo.countByTenantIdAndStatusIn(tenantId, ACTIVE_STATUSES),
-                maxActiveTasksPerTenant,
+                policy.maxActiveTasks(),
+                policy.monthlyBudgetUsd(),
                 tasksByStatus,
                 taskRepo.sumTokensUsedByTenantId(tenantId),
                 taskRepo.sumCostUsdByTenantId(tenantId)
         );
     }
 
-    private void enforceTenantConcurrencyQuota(String tenantId) {
+    private long enforceTenantGovernance(String tenantId, Long requestedTokenBudget, String primaryModel) {
+        TenantPolicyService.EffectiveTenantPolicy policy = tenantPolicyService.getEffectivePolicy(tenantId);
+        if (!policy.enabled()) {
+            throw new TenantSuspendedException(tenantId, "Tenant '" + tenantId + "' is suspended by dynamic policy");
+        }
+        if (primaryModel != null && !primaryModel.isBlank() && !policy.isModelAllowed(primaryModel)) {
+            throw new TenantSuspendedException(
+                    tenantId,
+                    "Model '" + primaryModel + "' is not allowed for tenant '" + tenantId + "' (tier=" + policy.planTier() + ")"
+            );
+        }
         long activeCount = taskRepo.countByTenantIdAndStatusIn(tenantId, ACTIVE_STATUSES);
-        if (activeCount >= maxActiveTasksPerTenant) {
+        if (activeCount >= policy.maxActiveTasks()) {
             throw new RateLimitExceededException(
-                    "Tenant '" + tenantId + "' exceeded max concurrent active tasks (" + maxActiveTasksPerTenant + ")",
+                    "Tenant '" + tenantId + "' exceeded max concurrent active tasks (" + policy.maxActiveTasks() + ")",
                     10
             );
         }
+        if (policy.monthlyBudgetUsd() > 0.0) {
+            double spentUsd = taskRepo.sumCostUsdByTenantId(tenantId);
+            if (spentUsd >= policy.monthlyBudgetUsd()) {
+                throw new BudgetExceededException(
+                        "tenant:" + tenantId,
+                        Math.round(spentUsd * 1_000_000L),
+                        Math.round(policy.monthlyBudgetUsd() * 1_000_000L)
+                );
+            }
+        }
+        if (requestedTokenBudget != null && requestedTokenBudget > 0) {
+            if (requestedTokenBudget > policy.maxTokenBudgetPerTask()) {
+                throw new IllegalArgumentException(
+                        "Requested tokenBudget (" + requestedTokenBudget + ") exceeds tenant policy limit (" + policy.maxTokenBudgetPerTask() + ")"
+                );
+            }
+            return requestedTokenBudget;
+        }
+        return Math.min(120_000L, policy.maxTokenBudgetPerTask());
     }
 
     /**

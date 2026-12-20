@@ -10,6 +10,7 @@ import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -28,8 +29,10 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -43,6 +46,7 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired TenantAuthFilter tenantAuthFilter;
     @Autowired DrainStateManager drainStateManager;
     @Autowired TaskOrchestrationService orchestrationService;
+    @Autowired TenantPolicyService tenantPolicyService;
 
     @AfterEach
     void tearDown() {
@@ -363,5 +367,136 @@ class SecurityAndWebhookIntegrationTest {
         mockMvc.perform(get("/actuator/health"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"));
+    }
+
+    @Test
+    void dynamicTenantPolicyEnforcesConcurrencyBudgetModelAllowlistAndSuspension() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String tenantId = "tenant-gov-tier";
+        String userToken = jwtTokenService.issueToken(tenantId, "dev-user", Set.of("USER"), Duration.ofMinutes(5));
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+
+        // 1. Non-admin cannot mutate tenant policy -> 403
+        mockMvc.perform(put("/api/system/tenants/{id}/policy", tenantId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"planTier": "STARTER", "maxActiveTasks": 1}
+                                """))
+                .andExpect(status().isForbidden());
+
+        String createdTaskId = null;
+        try {
+            // 2. Admin configures strict STARTER policy (maxActiveTasks=1, maxTokenBudget=50000, allowedModels=[deepseek-chat])
+            mockMvc.perform(put("/api/system/tenants/{id}/policy", tenantId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "planTier": "STARTER",
+                                      "enabled": true,
+                                      "maxActiveTasks": 1,
+                                      "maxTokenBudgetPerTask": 50000,
+                                      "monthlyBudgetUsd": 0.05,
+                                      "allowedModels": ["deepseek-chat"]
+                                    }
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.planTier").value("STARTER"))
+                    .andExpect(jsonPath("$.maxActiveTasks").value(1));
+
+            // 3. Oversized tokenBudget -> 400 Bad Request
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-gov-tier", "problemStatement": "Over budget", "tokenBudget": 99999}
+                                    """))
+                    .andExpect(status().isBadRequest());
+
+            // 4. Disallowed model on /v1/chat/completions -> 403 Forbidden
+            mockMvc.perform(post("/v1/chat/completions")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"model": "gpt-4o-pro", "messages": [{"role": "user", "content": "hi"}]}
+                                    """))
+                    .andExpect(status().isForbidden());
+
+            // 5. First valid task succeeds (201), second concurrent active task hits custom maxActiveTasks=1 -> 429!
+            MvcResult t1 = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-gov-tier", "problemStatement": "Task 1", "tokenBudget": 20000}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            createdTaskId = objectMapper.readTree(t1.getResponse().getContentAsString()).get("taskId").asText();
+
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-gov-tier", "problemStatement": "Task 2 hits quota", "tokenBudget": 20000}
+                                    """))
+                    .andExpect(status().isTooManyRequests());
+
+            // 6. Usage endpoint reflects active planTier & monthlyBudgetUsd
+            mockMvc.perform(get("/api/tenants/{id}/usage", tenantId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.planTier").value("STARTER"))
+                    .andExpect(jsonPath("$.maxActiveTasks").value(1))
+                    .andExpect(jsonPath("$.monthlyBudgetUsd").value(0.05));
+
+            // 7. Exceeding monthlyBudgetUsd triggers 402 Payment Required on next submission after cancelling active task
+            orchestrationService.recordTokenUsage(createdTaskId, 1000L, 0.06);
+            orchestrationService.cancelTask(createdTaskId);
+            createdTaskId = null;
+
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-gov-tier", "problemStatement": "Over monthly USD cap", "tokenBudget": 10000}
+                                    """))
+                    .andExpect(status().isPaymentRequired())
+                    .andExpect(jsonPath("$.error").value("BUDGET_EXCEEDED"));
+
+            // 8. Suspending tenant -> 403 TENANT_SUSPENDED
+            mockMvc.perform(put("/api/system/tenants/{id}/policy", tenantId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"enabled": false}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.enabled").value(false));
+
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-gov-tier", "problemStatement": "Suspended tenant"}
+                                    """))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.error").value("TENANT_SUSPENDED"));
+
+            // 9. Verify V4 Audit Trail recorded TENANT_POLICY_UPDATED
+            mockMvc.perform(get("/api/system/audit")
+                            .param("tenantId", tenantId)
+                            .param("action", "TENANT_POLICY_UPDATED")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(2)));
+        } finally {
+            if (createdTaskId != null) {
+                orchestrationService.cancelTask(createdTaskId);
+            }
+            mockMvc.perform(delete("/api/system/tenants/{id}/policy", tenantId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isNoContent());
+        }
     }
 }

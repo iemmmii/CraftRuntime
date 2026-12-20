@@ -2,9 +2,12 @@ package com.patchcraft.runtime.app.web;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.patchcraft.runtime.app.security.TenantContext;
+import com.patchcraft.runtime.common.exception.BudgetExceededException;
+import com.patchcraft.runtime.common.exception.TenantSuspendedException;
 import com.patchcraft.runtime.gateway.LlmGatewayProperties;
 import com.patchcraft.runtime.gateway.LlmGatewayService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -24,15 +27,18 @@ public class LlmProxyController {
     private final LlmGatewayService gatewayService;
     private final LlmGatewayProperties gatewayProperties;
     private final TaskOrchestrationService orchestrationService;
+    private final TenantPolicyService tenantPolicyService;
 
     public LlmProxyController(
             LlmGatewayService gatewayService,
             LlmGatewayProperties gatewayProperties,
-            TaskOrchestrationService orchestrationService
+            TaskOrchestrationService orchestrationService,
+            TenantPolicyService tenantPolicyService
     ) {
         this.gatewayService = gatewayService;
         this.gatewayProperties = gatewayProperties;
         this.orchestrationService = orchestrationService;
+        this.tenantPolicyService = tenantPolicyService;
     }
 
     @GetMapping("/models")
@@ -75,6 +81,26 @@ public class LlmProxyController {
                 .orElse(tenantId);
         if (taskId != null && !taskId.isBlank() && TenantContext.current().isPresent()) {
             TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        }
+
+        TenantPolicyService.EffectiveTenantPolicy policy = tenantPolicyService.getEffectivePolicy(effectiveTenantId);
+        if (!policy.enabled()) {
+            throw new TenantSuspendedException(effectiveTenantId, "Tenant '" + effectiveTenantId + "' is suspended by policy");
+        }
+        String requestedModel = body.get("model") instanceof String s ? s : gatewayProperties.getPrimaryModel();
+        if (!policy.isModelAllowed(requestedModel)) {
+            throw new TenantContext.TenantAccessDeniedException(
+                    "Model '" + requestedModel + "' is not permitted for tenant '" + effectiveTenantId + "'");
+        }
+        if (policy.monthlyBudgetUsd() > 0.0) {
+            double spentUsd = orchestrationService.getTenantCumulativeCostUsd(effectiveTenantId);
+            if (spentUsd >= policy.monthlyBudgetUsd()) {
+                throw new BudgetExceededException(
+                        taskId != null ? taskId : ("tenant:" + effectiveTenantId),
+                        Math.round(spentUsd * 1_000_000L),
+                        Math.round(policy.monthlyBudgetUsd() * 1_000_000L)
+                );
+            }
         }
 
         LlmGatewayService.ProxyResult result = gatewayService.proxyChatCompletion(
