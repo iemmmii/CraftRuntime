@@ -52,16 +52,35 @@ public class TenantAuthFilter extends OncePerRequestFilter {
         String path = request.getRequestURI();
 
         if (securityEnabled && path.startsWith("/internal/")) {
-            String supplied = request.getHeader(INTERNAL_TOKEN_HEADER);
-            if (supplied == null || !MessageDigest.isEqual(
-                    internalToken.getBytes(StandardCharsets.UTF_8),
-                    supplied.getBytes(StandardCharsets.UTF_8)
-            )) {
+            if (!hasValidInternalToken(request)) {
                 writeUnauthorized(response, "Missing or invalid X-Craft-Internal-Token");
                 return;
             }
             filterChain.doFilter(request, response);
             return;
+        }
+
+        if (securityEnabled && path.startsWith("/v1/")) {
+            if (hasValidInternalToken(request)) {
+                filterChain.doFilter(request, response);
+                return;
+            }
+            String auth = request.getHeader(HttpHeaders.AUTHORIZATION);
+            try {
+                if (auth != null && auth.startsWith("Bearer ")) {
+                    String token = auth.substring("Bearer ".length()).trim();
+                    TenantContext.set(jwtTokenService.verifyToken(token));
+                    filterChain.doFilter(request, response);
+                    return;
+                }
+                writeUnauthorized(response, "LLM Gateway requires Bearer JWT or X-Craft-Internal-Token");
+                return;
+            } catch (SecurityException ex) {
+                writeUnauthorized(response, ex.getMessage());
+                return;
+            } finally {
+                TenantContext.clear();
+            }
         }
 
         boolean requiresJwt = securityEnabled
@@ -88,6 +107,14 @@ public class TenantAuthFilter extends OncePerRequestFilter {
         } finally {
             TenantContext.clear();
         }
+    }
+
+    private boolean hasValidInternalToken(HttpServletRequest request) {
+        String supplied = request.getHeader(INTERNAL_TOKEN_HEADER);
+        return supplied != null && MessageDigest.isEqual(
+                internalToken.getBytes(StandardCharsets.UTF_8),
+                supplied.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     private void writeUnauthorized(HttpServletResponse response, String message) throws IOException {

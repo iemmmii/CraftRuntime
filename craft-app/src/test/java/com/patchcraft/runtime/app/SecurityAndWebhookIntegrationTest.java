@@ -128,7 +128,24 @@ class SecurityAndWebhookIntegrationTest {
                 .andExpect(status().isUnauthorized());
         mockMvc.perform(get("/internal/tasks/{taskId}/checkpoints", taskId)
                         .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "craft-internal-dev-token"))
-                .andExpect(status().isOk());
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().exists("X-Request-Id"));
+
+        // 7. LLM Proxy (/v1/chat/completions) rejects unauthenticated callers with 401 and blocks cross-tenant X-Task-Id with 403!
+        mockMvc.perform(post("/v1/chat/completions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]}
+                                """))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/v1/chat/completions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB)
+                        .header("X-Task-Id", taskId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"model": "deepseek-chat", "messages": [{"role": "user", "content": "steal tenant A task"}]}
+                                """))
+                .andExpect(status().isForbidden());
     }
 
     @Test

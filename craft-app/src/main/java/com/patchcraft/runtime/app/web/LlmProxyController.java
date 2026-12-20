@@ -1,6 +1,7 @@
 package com.patchcraft.runtime.app.web;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.gateway.LlmGatewayService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import org.springframework.http.ResponseEntity;
@@ -10,6 +11,8 @@ import java.util.Map;
 
 /**
  * OpenAI-Compatible transparent LLM proxy endpoint matching contracts/llm_proxy_contract.md.
+ * Binds effective tenant identity to authenticated JWT principals when present to prevent
+ * rate-limit bucket spoofing via forged X-Tenant-Id headers.
  */
 @RestController
 @RequestMapping("/v1")
@@ -30,8 +33,17 @@ public class LlmProxyController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestBody Map<String, Object> body
     ) {
+        // Anti-spoofing: non-admin JWT callers cannot impersonate another tenant's rate-limit bucket or task
+        String effectiveTenantId = TenantContext.current()
+                .filter(p -> !p.isAdmin())
+                .map(p -> p.tenantId())
+                .orElse(tenantId);
+        if (taskId != null && !taskId.isBlank() && TenantContext.current().isPresent()) {
+            TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        }
+
         LlmGatewayService.ProxyResult result = gatewayService.proxyChatCompletion(
-                taskId, tenantId, agentRole, authHeader, body);
+                taskId, effectiveTenantId, agentRole, authHeader, body);
 
         if (taskId != null && !taskId.isBlank()) {
             long totalTokens = result.promptTokens() + result.completionTokens();

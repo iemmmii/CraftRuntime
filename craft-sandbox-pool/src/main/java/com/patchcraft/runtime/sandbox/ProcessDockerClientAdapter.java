@@ -11,16 +11,21 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * Production Docker CLI adapter applying strict container isolation:
  * CPU/Memory/PID limits, dropped Linux capabilities, no-new-privileges, optional network=none,
- * and managed-by=craft-runtime label for zombie container reaping.
+ * managed-by=craft-runtime label for zombie container reaping, containerId flag-injection validation,
+ * and asynchronous bounded stdout draining so hung child processes always honor waitFor timeouts.
  */
 public class ProcessDockerClientAdapter implements DockerClientAdapter {
     private static final Logger log = LoggerFactory.getLogger(ProcessDockerClientAdapter.class);
     public static final String MANAGED_LABEL = "managed-by=craft-runtime";
+    private static final Pattern SAFE_CONTAINER_ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_.-]{1,127}$");
+    private static final int MAX_CAPTURED_CHARS = 65_536;
 
     @Override
     public String createWarmContainer(SandboxPoolProperties props) {
@@ -53,7 +58,7 @@ public class ProcessDockerClientAdapter implements DockerClientAdapter {
         cmd.add("sleep");
         cmd.add("infinity");
 
-        CommandResult res = run(cmd, 60);
+        CommandResult res = runCommand(cmd, 60);
         if (res.exitCode != 0 || res.output.isBlank()) {
             throw new IllegalStateException("Failed to create Docker warm container: " + res.output);
         }
@@ -64,14 +69,17 @@ public class ProcessDockerClientAdapter implements DockerClientAdapter {
 
     @Override
     public boolean isHealthy(String containerId) {
-        CommandResult res = run(List.of("docker", "inspect", "-f", "{{.State.Running}}", containerId), 10);
+        assertValidContainerId(containerId);
+        CommandResult res = runCommand(List.of("docker", "inspect", "-f", "{{.State.Running}}", containerId), 10);
         return res.exitCode == 0 && "true".equalsIgnoreCase(res.output.trim());
     }
 
     @Override
     public boolean resetWorkspace(String containerId) {
-        CommandResult res = run(
-                List.of("docker", "exec", containerId, "bash", "-lc",
+        assertValidContainerId(containerId);
+        // Use POSIX `sh -c` instead of `bash -lc` so both Debian slim and Alpine images work seamlessly
+        CommandResult res = runCommand(
+                List.of("docker", "exec", containerId, "sh", "-c",
                         "rm -rf /workspace/* /workspace/.[!.]* /tmp/patchcraft_outputs 2>/dev/null || true"),
                 15
         );
@@ -80,7 +88,8 @@ public class ProcessDockerClientAdapter implements DockerClientAdapter {
 
     @Override
     public void destroyContainer(String containerId) {
-        CommandResult res = run(List.of("docker", "rm", "-f", containerId), 20);
+        assertValidContainerId(containerId);
+        CommandResult res = runCommand(List.of("docker", "rm", "-f", containerId), 20);
         if (res.exitCode != 0) {
             log.warn("docker rm -f {} exited {}: {}", containerId, res.exitCode, res.output);
         }
@@ -88,7 +97,7 @@ public class ProcessDockerClientAdapter implements DockerClientAdapter {
 
     @Override
     public Set<String> listManagedContainers() {
-        CommandResult res = run(
+        CommandResult res = runCommand(
                 List.of("docker", "ps", "-aq", "--filter", "label=" + MANAGED_LABEL),
                 15
         );
@@ -104,28 +113,54 @@ public class ProcessDockerClientAdapter implements DockerClientAdapter {
         return ids;
     }
 
-    private record CommandResult(int exitCode, String output) {}
+    static void assertValidContainerId(String containerId) {
+        if (containerId == null || !SAFE_CONTAINER_ID.matcher(containerId).matches()) {
+            throw new IllegalArgumentException("Invalid or unsafe containerId: " + containerId);
+        }
+    }
 
-    private CommandResult run(List<String> cmd, int timeoutSec) {
+    record CommandResult(int exitCode, String output) {}
+
+    /**
+     * Drains combined stdout/stderr asynchronously with a bounded buffer BEFORE waiting on timeout,
+     * preventing hung child processes from deadlocking `readLine()` indefinitely.
+     */
+    CommandResult runCommand(List<String> cmd, int timeoutSec) {
+        Process p = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
-            Process p = pb.start();
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line).append('\n');
+            p = pb.start();
+
+            final Process running = p;
+            CompletableFuture<String> outputFuture = CompletableFuture.supplyAsync(() -> {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(running.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (sb.length() < MAX_CAPTURED_CHARS) {
+                            sb.append(line).append('\n');
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // Expected when process is forcibly destroyed on timeout
                 }
-            }
+                return sb.toString();
+            });
+
             boolean finished = p.waitFor(timeoutSec, TimeUnit.SECONDS);
             if (!finished) {
                 p.destroyForcibly();
-                return new CommandResult(-1, "Command timed out: " + cmd);
+                p.waitFor(2, TimeUnit.SECONDS);
+                return new CommandResult(-1, "Command timed out after " + timeoutSec + "s: " + cmd);
             }
-            return new CommandResult(p.exitValue(), sb.toString());
+            String out = outputFuture.get(2, TimeUnit.SECONDS);
+            return new CommandResult(p.exitValue(), out);
         } catch (Exception e) {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
             return new CommandResult(-1, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         }
     }
