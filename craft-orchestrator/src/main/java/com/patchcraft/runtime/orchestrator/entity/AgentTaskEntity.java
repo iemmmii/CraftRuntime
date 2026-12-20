@@ -1,0 +1,109 @@
+package com.patchcraft.runtime.orchestrator.entity;
+
+import com.patchcraft.runtime.common.contract.TaskStatus;
+import jakarta.persistence.*;
+
+import java.time.Instant;
+
+@Entity
+@Table(name = "agent_task", indexes = {
+        @Index(name = "idx_task_tenant_created", columnList = "tenant_id, created_at"),
+        @Index(name = "idx_task_status", columnList = "status")
+})
+public class AgentTaskEntity {
+    @Id
+    @Column(name = "task_id", length = 64)
+    private String taskId;
+
+    @Column(name = "tenant_id", nullable = false, length = 64)
+    private String tenantId;
+
+    @Column(name = "repo_url", length = 512)
+    private String repoUrl;
+
+    @Column(name = "problem_statement", nullable = false, columnDefinition = "TEXT")
+    private String problemStatement;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "status", nullable = false, length = 32)
+    private TaskStatus status;
+
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
+
+    @Column(name = "container_id", length = 128)
+    private String containerId;
+
+    @Column(name = "latest_checkpoint_id", length = 64)
+    private String latestCheckpointId;
+
+    @Column(name = "parent_task_id", length = 64)
+    private String parentTaskId;
+
+    @Column(name = "forked_from_checkpoint_id", length = 64)
+    private String forkedFromCheckpointId;
+
+    @Column(name = "token_budget", nullable = false)
+    private long tokenBudget = 120_000L;
+
+    @Column(name = "token_used", nullable = false)
+    private long tokenUsed = 0L;
+
+    @Column(name = "cost_usd", nullable = false)
+    private double costUsd = 0.0;
+
+    @Column(name = "last_seq_id", nullable = false)
+    private long lastSeqId = 0L;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    @PrePersist
+    void onCreate() {
+        Instant now = Instant.now();
+        if (createdAt == null) createdAt = now;
+        updatedAt = now;
+    }
+
+    @PreUpdate
+    void onUpdate() {
+        updatedAt = Instant.now();
+    }
+
+    public String getTaskId() { return taskId; }
+    public void setTaskId(String taskId) { this.taskId = taskId; }
+    public String getTenantId() { return tenantId; }
+    public void setTenantId(String tenantId) { this.tenantId = tenantId; }
+    public String getRepoUrl() { return repoUrl; }
+    public void setRepoUrl(String repoUrl) { this.repoUrl = repoUrl; }
+    public String getProblemStatement() { return problemStatement; }
+    public void setProblemStatement(String problemStatement) { this.problemStatement = problemStatement; }
+    public TaskStatus getStatus() { return status; }
+    public void setStatus(TaskStatus status) { this.status = status; }
+    public long getVersion() { return version; }
+    public void setVersion(long version) { this.version = version; }
+    public String getContainerId() { return containerId; }
+    public void setContainerId(String containerId) { this.containerId = containerId; }
+    public String getLatestCheckpointId() { return latestCheckpointId; }
+    public void setLatestCheckpointId(String latestCheckpointId) { this.latestCheckpointId = latestCheckpointId; }
+    public String getParentTaskId() { return parentTaskId; }
+    public void setParentTaskId(String parentTaskId) { this.parentTaskId = parentTaskId; }
+    public String getForkedFromCheckpointId() { return forkedFromCheckpointId; }
+    public void setForkedFromCheckpointId(String forkedFromCheckpointId) { this.forkedFromCheckpointId = forkedFromCheckpointId; }
+    public long getTokenBudget() { return tokenBudget; }
+    public void setTokenBudget(long tokenBudget) { this.tokenBudget = tokenBudget; }
+    public long getTokenUsed() { return tokenUsed; }
+    public void setTokenUsed(long tokenUsed) { this.tokenUsed = tokenUsed; }
+    public double getCostUsd() { return costUsd; }
+    public void setCostUsd(double costUsd) { this.costUsd = costUsd; }
+    public long getLastSeqId() { return lastSeqId; }
+    public void setLastSeqId(long lastSeqId) { this.lastSeqId = lastSeqId; }
+    public Instant getCreatedAt() { return createdAt; }
+    public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
+    public Instant getUpdatedAt() { return updatedAt; }
+    public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
+}

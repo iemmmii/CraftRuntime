@@ -1,0 +1,411 @@
+package com.patchcraft.runtime.orchestrator.service;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.common.contract.*;
+import com.patchcraft.runtime.common.exception.CraftRuntimeException;
+import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
+import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
+import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
+import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
+import com.patchcraft.runtime.orchestrator.entity.ApprovalRequestEntity;
+import com.patchcraft.runtime.orchestrator.repository.AgentCheckpointRepository;
+import com.patchcraft.runtime.orchestrator.repository.AgentEventRepository;
+import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
+import com.patchcraft.runtime.orchestrator.repository.ApprovalRequestRepository;
+import com.patchcraft.runtime.orchestrator.sse.SseEventBroadcaster;
+import com.patchcraft.runtime.orchestrator.state.TaskStateMachine;
+import com.patchcraft.runtime.sandbox.SandboxLease;
+import com.patchcraft.runtime.sandbox.WarmSandboxPool;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+@Service
+public class TaskOrchestrationService {
+    private final AgentTaskRepository taskRepo;
+    private final AgentEventRepository eventRepo;
+    private final AgentCheckpointRepository checkpointRepo;
+    private final ApprovalRequestRepository approvalRepo;
+    private final WarmSandboxPool sandboxPool;
+    private final CommandDispatcher commandDispatcher;
+    private final SseEventBroadcaster sseBroadcaster;
+    private final ObjectMapper objectMapper;
+
+    public TaskOrchestrationService(
+            AgentTaskRepository taskRepo,
+            AgentEventRepository eventRepo,
+            AgentCheckpointRepository checkpointRepo,
+            ApprovalRequestRepository approvalRepo,
+            WarmSandboxPool sandboxPool,
+            CommandDispatcher commandDispatcher,
+            SseEventBroadcaster sseBroadcaster,
+            ObjectMapper objectMapper
+    ) {
+        this.taskRepo = taskRepo;
+        this.eventRepo = eventRepo;
+        this.checkpointRepo = checkpointRepo;
+        this.approvalRepo = approvalRepo;
+        this.sandboxPool = sandboxPool;
+        this.commandDispatcher = commandDispatcher;
+        this.sseBroadcaster = sseBroadcaster;
+        this.objectMapper = objectMapper;
+    }
+
+    @Transactional
+    public AgentTaskEntity submitTask(
+            String tenantId,
+            String repoUrl,
+            String problemStatement,
+            Long tokenBudget,
+            String llmProxyBaseUrl,
+            String primaryModel,
+            PolicyConfig policy
+    ) {
+        String taskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        AgentTaskEntity task = new AgentTaskEntity();
+        task.setTaskId(taskId);
+        task.setTenantId(tenantId);
+        task.setRepoUrl(repoUrl);
+        task.setProblemStatement(problemStatement);
+        task.setStatus(TaskStatus.PENDING);
+        task.setTokenBudget(tokenBudget != null && tokenBudget > 0 ? tokenBudget : 120_000L);
+        taskRepo.save(task);
+
+        transition(task, TaskStatus.ALLOCATING);
+        SandboxLease lease = sandboxPool.borrow(taskId);
+        task.setContainerId(lease.containerId());
+        transition(task, TaskStatus.RUNNING);
+        taskRepo.save(task);
+
+        LlmConfig llmConfig = new LlmConfig(
+                llmProxyBaseUrl != null ? llmProxyBaseUrl : "http://localhost:8080/v1",
+                "internal-scoped-token",
+                primaryModel != null ? primaryModel : "deepseek/deepseek-chat",
+                primaryModel != null ? primaryModel : "deepseek/deepseek-chat"
+        );
+        TaskCommand cmd = TaskCommand.start(
+                taskId,
+                tenantId,
+                lease.containerId(),
+                problemStatement,
+                llmConfig,
+                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
+                policy != null ? policy : PolicyConfig.defaults()
+        );
+        commandDispatcher.dispatch(cmd);
+        return task;
+    }
+
+    /**
+     * Idempotent Event Sourcing ingestion: deduplicates by (task_id, seq_id), advances state machine,
+     * opens HITL approval requests, releases sandbox on terminal events, and broadcasts via SSE.
+     */
+    @Transactional
+    public AgentEventEntity ingestEvent(AgentEvent event) {
+        Optional<AgentEventEntity> existing = eventRepo.findByTaskIdAndSeqId(event.taskId(), event.seqId());
+        if (existing.isPresent()) {
+            return existing.get();
+        }
+
+        AgentTaskEntity task = requireTask(event.taskId());
+
+        AgentEventEntity entity = new AgentEventEntity();
+        entity.setTaskId(event.taskId());
+        entity.setSeqId(event.seqId());
+        entity.setStepCount(event.stepCount());
+        entity.setEventType(event.eventType());
+        entity.setTraceId(event.traceId());
+        entity.setPayloadJson(toJson(event));
+        entity.setCreatedAt(event.timestamp() != null ? event.timestamp() : Instant.now());
+        AgentEventEntity saved = eventRepo.save(entity);
+
+        if (event.seqId() > task.getLastSeqId()) {
+            task.setLastSeqId(event.seqId());
+        }
+
+        Map<String, Object> payload = event.payload() != null ? event.payload() : Map.of();
+        switch (event.eventType()) {
+            case TASK_STARTED -> {
+                if (task.getStatus() == TaskStatus.RESUMING || task.getStatus() == TaskStatus.ALLOCATING) {
+                    transition(task, TaskStatus.RUNNING);
+                }
+            }
+            case CHECKPOINT_SAVED -> {
+                Object ckptId = payload.get("checkpoint_id");
+                if (ckptId != null) {
+                    task.setLatestCheckpointId(ckptId.toString());
+                }
+            }
+            case APPROVAL_REQUIRED -> {
+                transition(task, TaskStatus.WAITING_APPROVAL);
+                String approvalId = String.valueOf(payload.getOrDefault("approval_id", "appr_" + UUID.randomUUID().toString().substring(0, 8)));
+                if (!approvalRepo.existsById(approvalId)) {
+                    ApprovalRequestEntity req = new ApprovalRequestEntity();
+                    req.setApprovalId(approvalId);
+                    req.setTaskId(task.getTaskId());
+                    req.setCheckpointId(String.valueOf(payload.getOrDefault("checkpoint_id", task.getLatestCheckpointId())));
+                    req.setToolName(String.valueOf(payload.getOrDefault("tool_name", "bash")));
+                    req.setCommandPreview(String.valueOf(payload.getOrDefault("command", "")));
+                    req.setRiskReason(String.valueOf(payload.getOrDefault("risk_reason", "High-risk command")));
+                    req.setStatus("PENDING");
+                    req.setCreatedAt(Instant.now());
+                    approvalRepo.save(req);
+                }
+            }
+            case TASK_FINISHED -> {
+                applyMetricsFromPayload(task, payload);
+                transition(task, TaskStatus.COMPLETED);
+                releaseTaskSandbox(task, true);
+            }
+            case TASK_FAILED -> {
+                applyMetricsFromPayload(task, payload);
+                if (!task.getStatus().isTerminal()) {
+                    transition(task, TaskStatus.FAILED);
+                }
+                releaseTaskSandbox(task, false);
+            }
+            default -> {
+                // THOUGHT / TOOL_CALL / TOOL_RESULT / CONTEXT_COMPACTED / DOOM_LOOP_DETECTED / SUBAGENT_*
+            }
+        }
+
+        taskRepo.save(task);
+        sseBroadcaster.broadcast(saved);
+        return saved;
+    }
+
+    @Transactional
+    public AgentCheckpointEntity saveCheckpointJson(String taskId, String rawCheckpointJson) {
+        requireTask(taskId);
+        try {
+            JsonNode root = objectMapper.readTree(rawCheckpointJson);
+            String checkpointId = root.path("checkpoint_id").asText();
+            if (checkpointId.isBlank()) {
+                throw new IllegalArgumentException("checkpoint_id is required");
+            }
+            AgentCheckpointEntity entity = new AgentCheckpointEntity();
+            entity.setCheckpointId(checkpointId);
+            entity.setTaskId(taskId);
+            entity.setParentCheckpointId(root.path("parent_checkpoint_id").isNull() ? null : root.path("parent_checkpoint_id").asText(null));
+            entity.setStepCount(root.path("step_count").asInt(0));
+            entity.setSeqId(root.path("seq_id").asLong(0));
+            entity.setStatus(root.path("status").asText("RUNNING"));
+            entity.setStateJson(rawCheckpointJson);
+            entity.setCreatedAt(Instant.now());
+            return checkpointRepo.save(entity);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Invalid checkpoint JSON payload", e);
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<AgentCheckpointEntity> loadCheckpoint(String taskId, String checkpointId) {
+        return checkpointRepo.findById(checkpointId).filter(c -> c.getTaskId().equals(taskId));
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<AgentCheckpointEntity> loadLatestCheckpoint(String taskId) {
+        return checkpointRepo.findTopByTaskIdOrderByCreatedAtDesc(taskId);
+    }
+
+    @Transactional(readOnly = true)
+    public List<String> listCheckpointIds(String taskId) {
+        return checkpointRepo.findByTaskIdOrderByCreatedAtAsc(taskId)
+                .stream().map(AgentCheckpointEntity::getCheckpointId).toList();
+    }
+
+    /**
+     * Human-in-the-Loop approval endpoint: validates WAITING_APPROVAL state, persists audit decision,
+     * transitions WAITING_APPROVAL -> RESUMING, and dispatches RESUME TaskCommand to any free worker.
+     */
+    @Transactional
+    public ApprovalRequestEntity submitApprovalDecision(String approvalId, ApprovalDecision decision) {
+        ApprovalRequestEntity req = approvalRepo.findById(approvalId)
+                .orElseThrow(() -> new CraftRuntimeException("Approval request not found: " + approvalId));
+        if (!"PENDING".equals(req.getStatus())) {
+            throw new CraftRuntimeException("Approval " + approvalId + " already decided with status " + req.getStatus());
+        }
+
+        AgentTaskEntity task = requireTask(req.getTaskId());
+        TaskStateMachine.assertTransition(task.getTaskId(), task.getStatus(), TaskStatus.RESUMING);
+
+        req.setStatus(Boolean.TRUE.equals(decision.approved()) ? "APPROVED" : "REJECTED");
+        req.setReviewerId(decision.reviewerId());
+        req.setDecisionJson(toJson(decision));
+        req.setDecidedAt(Instant.now());
+        approvalRepo.save(req);
+
+        transition(task, TaskStatus.RESUMING);
+        taskRepo.save(task);
+
+        TaskCommand resumeCmd = TaskCommand.resume(
+                task.getTaskId(),
+                task.getTenantId(),
+                task.getContainerId(),
+                req.getCheckpointId(),
+                decision,
+                new LlmConfig("http://localhost:8080/v1", "internal-scoped-token", "deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
+                PolicyConfig.defaults()
+        );
+        commandDispatcher.dispatch(resumeCmd);
+        return req;
+    }
+
+    /**
+     * Time-Travel replay: creates a branched child task starting from an existing checkpoint snapshot.
+     */
+    @Transactional
+    public AgentTaskEntity forkFromCheckpoint(String sourceTaskId, String checkpointId, String overrideInstruction) {
+        AgentTaskEntity sourceTask = requireTask(sourceTaskId);
+        AgentCheckpointEntity sourceCkpt = loadCheckpoint(sourceTaskId, checkpointId)
+                .orElseThrow(() -> new CraftRuntimeException("Checkpoint not found: " + checkpointId));
+
+        String forkedTaskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        AgentTaskEntity forked = new AgentTaskEntity();
+        forked.setTaskId(forkedTaskId);
+        forked.setTenantId(sourceTask.getTenantId());
+        forked.setRepoUrl(sourceTask.getRepoUrl());
+        forked.setProblemStatement(overrideInstruction != null && !overrideInstruction.isBlank()
+                ? overrideInstruction : sourceTask.getProblemStatement());
+        forked.setStatus(TaskStatus.PENDING);
+        forked.setParentTaskId(sourceTaskId);
+        forked.setForkedFromCheckpointId(checkpointId);
+        forked.setTokenBudget(sourceTask.getTokenBudget());
+        taskRepo.save(forked);
+
+        // Clone checkpoint under the new task ID with parent_checkpoint_id pointing to original
+        String newCkptId = "ckpt_fork_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        AgentCheckpointEntity cloned = new AgentCheckpointEntity();
+        cloned.setCheckpointId(newCkptId);
+        cloned.setTaskId(forkedTaskId);
+        cloned.setParentCheckpointId(sourceCkpt.getCheckpointId());
+        cloned.setStepCount(sourceCkpt.getStepCount());
+        cloned.setSeqId(0L);
+        cloned.setStatus("RUNNING");
+        cloned.setStateJson(sourceCkpt.getStateJson());
+        cloned.setCreatedAt(Instant.now());
+        checkpointRepo.save(cloned);
+
+        transition(forked, TaskStatus.ALLOCATING);
+        SandboxLease lease = sandboxPool.borrow(forkedTaskId);
+        forked.setContainerId(lease.containerId());
+        forked.setLatestCheckpointId(newCkptId);
+        transition(forked, TaskStatus.RUNNING);
+        taskRepo.save(forked);
+
+        TaskCommand resumeCmd = TaskCommand.resume(
+                forkedTaskId,
+                forked.getTenantId(),
+                lease.containerId(),
+                newCkptId,
+                null,
+                new LlmConfig("http://localhost:8080/v1", "internal-scoped-token", "deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+                LimitsConfig.defaults(),
+                PolicyConfig.defaults()
+        );
+        commandDispatcher.dispatch(resumeCmd);
+        return forked;
+    }
+
+    @Transactional
+    public AgentTaskEntity cancelTask(String taskId) {
+        AgentTaskEntity task = requireTask(taskId);
+        if (!task.getStatus().isTerminal()) {
+            transition(task, TaskStatus.CANCELLED);
+            releaseTaskSandbox(task, false);
+            taskRepo.save(task);
+            commandDispatcher.dispatch(TaskCommand.cancel(taskId, task.getTenantId()));
+        }
+        return task;
+    }
+
+    @Transactional(readOnly = true)
+    public SseEmitter streamTaskEvents(String taskId, long lastEventId) {
+        requireTask(taskId);
+        List<AgentEventEntity> backlog = eventRepo.findByTaskIdAndSeqIdGreaterThanOrderBySeqIdAsc(taskId, lastEventId);
+        return sseBroadcaster.subscribe(taskId, backlog);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AgentEventEntity> getEventsAfter(String taskId, long afterSeqId) {
+        requireTask(taskId);
+        return eventRepo.findByTaskIdAndSeqIdGreaterThanOrderBySeqIdAsc(taskId, afterSeqId);
+    }
+
+    @Transactional(readOnly = true)
+    public AgentTaskEntity getTask(String taskId) {
+        return requireTask(taskId);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AgentTaskEntity> listTasks(String tenantId) {
+        return tenantId == null || tenantId.isBlank()
+                ? taskRepo.findAll()
+                : taskRepo.findByTenantIdOrderByCreatedAtDesc(tenantId);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ApprovalRequestEntity> listPendingApprovals() {
+        return approvalRepo.findByStatusOrderByCreatedAtAsc("PENDING");
+    }
+
+    @Transactional
+    public void recordTokenUsage(String taskId, long additionalTokens, double additionalCostUsd) {
+        taskRepo.findById(taskId).ifPresent(task -> {
+            task.setTokenUsed(task.getTokenUsed() + Math.max(0, additionalTokens));
+            task.setCostUsd(task.getCostUsd() + Math.max(0.0, additionalCostUsd));
+            taskRepo.save(task);
+        });
+    }
+
+    private void transition(AgentTaskEntity task, TaskStatus target) {
+        TaskStateMachine.assertTransition(task.getTaskId(), task.getStatus(), target);
+        task.setStatus(target);
+    }
+
+    private void releaseTaskSandbox(AgentTaskEntity task, boolean recycle) {
+        if (task.getContainerId() != null) {
+            sandboxPool.release(task.getContainerId(), recycle);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void applyMetricsFromPayload(AgentTaskEntity task, Map<String, Object> payload) {
+        Object metricsObj = payload.get("metrics");
+        if (metricsObj instanceof Map<?, ?> m) {
+            Object prompt = m.get("prompt_tokens");
+            Object comp = m.get("completion_tokens");
+            Object cost = m.get("cost_usd");
+            long totalTokens = (prompt instanceof Number p ? p.longValue() : 0L)
+                    + (comp instanceof Number c ? c.longValue() : 0L);
+            if (totalTokens > task.getTokenUsed()) {
+                task.setTokenUsed(totalTokens);
+            }
+            if (cost instanceof Number costNum && costNum.doubleValue() > task.getCostUsd()) {
+                task.setCostUsd(costNum.doubleValue());
+            }
+        }
+    }
+
+    private AgentTaskEntity requireTask(String taskId) {
+        return taskRepo.findById(taskId)
+                .orElseThrow(() -> new CraftRuntimeException("Task not found: " + taskId));
+    }
+
+    private String toJson(Object obj) {
+        try {
+            return objectMapper.writeValueAsString(obj);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("JSON serialization failed", e);
+        }
+    }
+}

@@ -1,0 +1,281 @@
+package com.patchcraft.runtime.app;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.common.contract.*;
+import com.patchcraft.runtime.gateway.LlmGatewayProperties;
+import com.patchcraft.runtime.gateway.UpstreamLlmClient;
+import com.patchcraft.runtime.orchestrator.dispatch.InMemoryCommandDispatcher;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class CraftRuntimeIntegrationTest {
+
+    static final AtomicBoolean FAIL_PRIMARY_UPSTREAM = new AtomicBoolean(false);
+
+    @TestConfiguration
+    static class StubLlmConfig {
+        @Bean
+        @Primary
+        UpstreamLlmClient stubUpstreamLlmClient(ObjectMapper mapper) {
+            return (baseUrl, apiKey, requestBody) -> {
+                if (FAIL_PRIMARY_UPSTREAM.get() && baseUrl.contains("deepseek")) {
+                    throw new RuntimeException("Simulated 503 primary outage");
+                }
+                String model = String.valueOf(requestBody.getOrDefault("model", "deepseek-chat"));
+                return mapper.valueToTree(Map.of(
+                        "id", "chatcmpl-test",
+                        "model", model,
+                        "choices", List.of(Map.of("index", 0, "message", Map.of("role", "assistant", "content", "ok"))),
+                        "usage", Map.of(
+                                "prompt_tokens", 600,
+                                "completion_tokens", 100,
+                                "prompt_tokens_details", Map.of("cached_tokens", 400)
+                        )
+                ));
+            };
+        }
+    }
+
+    @Autowired MockMvc mockMvc;
+    @Autowired ObjectMapper objectMapper;
+    @Autowired InMemoryCommandDispatcher dispatcher;
+    @Autowired LlmGatewayProperties llmProps;
+
+    @BeforeEach
+    void reset() {
+        dispatcher.clear();
+        FAIL_PRIMARY_UPSTREAM.set(false);
+        llmProps.setPrimaryModel("deepseek-primary");
+        llmProps.setFastModel("deepseek-fast");
+        llmProps.setFallbackBaseUrl("http://fallback-llm.local");
+    }
+
+    @Test
+    void fullLifecycleEventSourcingHitlSuspendResumeAndTimeTravelFork() throws Exception {
+        // 1. Submit task -> allocates warm container & dispatches START command
+        MvcResult submitRes = mockMvc.perform(post("/api/tasks")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "tenantId": "tenant-alpha",
+                                  "repoUrl": "https://github.com/iemmmii/PatchCraft.git",
+                                  "problemStatement": "Fix race condition in OrderService",
+                                  "tokenBudget": 50000
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RUNNING"))
+                .andExpect(jsonPath("$.containerId").isNotEmpty())
+                .andReturn();
+
+        JsonNode taskJson = objectMapper.readTree(submitRes.getResponse().getContentAsString());
+        String taskId = taskJson.get("taskId").asText();
+        assertThat(dispatcher.getDispatched()).hasSize(1);
+        assertThat(dispatcher.getDispatched().get(0).commandType()).isEqualTo(CommandType.START);
+
+        // 2. Save checkpoint via /internal/tasks/{id}/checkpoints
+        String ckptJson = """
+                {
+                  "schema_version": "1.0",
+                  "task_id": "%s",
+                  "checkpoint_id": "ckpt_0002_hitl",
+                  "step_count": 2,
+                  "seq_id": 2,
+                  "status": "WAITING_APPROVAL",
+                  "created_at": "2026-12-20T10:00:00Z",
+                  "messages": [{"role": "system", "content": "sys"}]
+                }
+                """.formatted(taskId);
+        mockMvc.perform(post("/internal/tasks/{taskId}/checkpoints", taskId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(ckptJson))
+                .andExpect(status().isCreated());
+
+        // 3. Ingest events (including duplicate seq_id=1 to verify idempotency!)
+        AgentEvent ev1 = new AgentEvent("1.0", taskId, 1, 1, EventType.THOUGHT, Instant.now(), "trace-1", Map.of("content", "Inspecting"));
+        mockMvc.perform(post("/internal/events").contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(ev1)))
+                .andExpect(status().isAccepted());
+        mockMvc.perform(post("/internal/events").contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(ev1)))
+                .andExpect(status().isAccepted()); // idempotent duplicate
+
+        AgentEvent ev2 = new AgentEvent("1.0", taskId, 2, 2, EventType.APPROVAL_REQUIRED, Instant.now(), "trace-1", Map.of(
+                "approval_id", "appr_push_01",
+                "checkpoint_id", "ckpt_0002_hitl",
+                "tool_name", "bash",
+                "command", "git push origin main",
+                "risk_reason", "High-risk git push"
+        ));
+        mockMvc.perform(post("/internal/events").contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(ev2)))
+                .andExpect(status().isAccepted());
+
+        // Verify task moved to WAITING_APPROVAL and incremental history replay works
+        mockMvc.perform(get("/api/tasks/{taskId}", taskId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("WAITING_APPROVAL"));
+
+        mockMvc.perform(get("/api/tasks/{taskId}/events/history", taskId).param("afterSeqId", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].seqId").value(2));
+
+        // 4. Reviewer approves -> transitions WAITING_APPROVAL -> RESUMING & dispatches RESUME command
+        mockMvc.perform(post("/api/approvals/{id}/decision", "appr_push_01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "approval_id": "appr_push_01",
+                                  "approved": true,
+                                  "modified_command": "git push origin fix/safe",
+                                  "reviewer_id": "tech-lead",
+                                  "comment": "Push to feature branch instead"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("APPROVED"));
+
+        assertThat(dispatcher.getDispatched()).hasSize(2);
+        assertThat(dispatcher.getDispatched().get(1).commandType()).isEqualTo(CommandType.RESUME);
+        assertThat(dispatcher.getDispatched().get(1).checkpointRef()).isEqualTo("ckpt_0002_hitl");
+
+        // 5. Worker resumes and emits TASK_FINISHED -> COMPLETED
+        AgentEvent ev3 = new AgentEvent("1.0", taskId, 3, 3, EventType.TASK_FINISHED, Instant.now(), "trace-1",
+                Map.of("exit_status", "Submitted", "metrics", Map.of("prompt_tokens", 1200, "completion_tokens", 300, "cost_usd", 0.02)));
+        mockMvc.perform(post("/internal/events").contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(ev3)))
+                .andExpect(status().isAccepted());
+
+        mockMvc.perform(get("/api/tasks/{taskId}", taskId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"))
+                .andExpect(jsonPath("$.tokenUsed").value(1500));
+
+        // 6. Illegal transition on terminal COMPLETED task -> HTTP 409 Conflict
+        AgentEvent illegalEv = new AgentEvent("1.0", taskId, 4, 4, EventType.APPROVAL_REQUIRED, Instant.now(), null, Map.of());
+        mockMvc.perform(post("/internal/events").contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(illegalEv)))
+                .andExpect(status().isConflict());
+
+        // 7. Time-Travel fork from historical checkpoint -> creates child task
+        mockMvc.perform(post("/api/tasks/{taskId}/fork", taskId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "checkpointId": "ckpt_0002_hitl",
+                                  "overrideInstruction": "Try alternative lock-free fix"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.parentTaskId").value(taskId))
+                .andExpect(jsonPath("$.forkedFromCheckpointId").value("ckpt_0002_hitl"))
+                .andExpect(jsonPath("$.status").value("RUNNING"));
+    }
+
+    @Test
+    void llmGatewayRoutesByRoleFallsBackOnOutageAndEnforces402BudgetLimit() throws Exception {
+        // Create task with tight 1000-token budget
+        MvcResult taskRes = mockMvc.perform(post("/api/tasks")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "tenantId": "tenant-llm",
+                                  "problemStatement": "Test budget guard",
+                                  "tokenBudget": 1000
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String taskId = objectMapper.readTree(taskRes.getResponse().getContentAsString()).get("taskId").asText();
+
+        // 1. Subagent role routes to fast model (uses 700 tokens -> within 1000 budget)
+        mockMvc.perform(post("/v1/chat/completions")
+                        .header("X-Task-Id", taskId)
+                        .header("X-Tenant-Id", "tenant-llm")
+                        .header("X-Agent-Role", "compressor")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"model": "ignored", "messages": [{"role": "user", "content": "summarize"}]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Craft-Routed-Model", "deepseek-fast"))
+                .andExpect(header().string("X-Craft-Used-Fallback", "false"));
+
+        // 2. Primary outage triggers Resilience4j fallback seamlessly (uses +700 -> total 1400 > 1000)
+        FAIL_PRIMARY_UPSTREAM.set(true);
+        mockMvc.perform(post("/v1/chat/completions")
+                        .header("X-Task-Id", taskId)
+                        .header("X-Tenant-Id", "tenant-llm")
+                        .header("X-Agent-Role", "executor")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"model": "ignored", "messages": [{"role": "user", "content": "fix bug"}]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Craft-Routed-Model", "deepseek-primary"))
+                .andExpect(header().string("X-Craft-Used-Fallback", "true"));
+
+        // 3. Next call immediately blocked with HTTP 402 Payment Required!
+        mockMvc.perform(post("/v1/chat/completions")
+                        .header("X-Task-Id", taskId)
+                        .header("X-Tenant-Id", "tenant-llm")
+                        .header("X-Agent-Role", "executor")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"model": "ignored", "messages": [{"role": "user", "content": "one more"}]}
+                                """))
+                .andExpect(status().isPaymentRequired())
+                .andExpect(jsonPath("$.error").value("BUDGET_EXCEEDED"));
+    }
+
+    @Test
+    void mcpRegistryValidatesManifestAndComputesSha256() throws Exception {
+        String validManifest = """
+                {
+                  "server_name": "maven-tools",
+                  "version": "1.0.0",
+                  "tools": [
+                    {
+                      "name": "run_unit_tests",
+                      "description": "Run JUnit suite",
+                      "inputSchema": {"type": "object", "properties": {"module": {"type": "string"}}}
+                    }
+                  ]
+                }
+                """;
+
+        mockMvc.perform(post("/api/registry/mcp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validManifest))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.serverName").value("maven-tools"))
+                .andExpect(jsonPath("$.toolCount").value(1))
+                .andExpect(jsonPath("$.sha256Checksum").isNotEmpty());
+
+        // Invalid manifest (missing object inputSchema) -> HTTP 400
+        mockMvc.perform(post("/api/registry/mcp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"server_name": "bad", "version": "1.0.0", "tools": [{"name": "t1"}]}
+                                """))
+                .andExpect(status().isBadRequest());
+    }
+}

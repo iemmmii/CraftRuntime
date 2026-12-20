@@ -1,0 +1,14 @@
+# Maven
+target/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Secrets & local runtime
+.env
+*.log

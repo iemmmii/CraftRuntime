@@ -1,0 +1,18 @@
+package com.patchcraft.runtime.common.contract;
+
+public enum EventType {
+    TASK_STARTED,
+    THOUGHT,
+    TOOL_CALL,
+    TOOL_RESULT,
+    OUTPUT_EXTERNALIZED,
+    CONTEXT_COMPACTED,
+    DOOM_LOOP_DETECTED,
+    SUBAGENT_STARTED,
+    SUBAGENT_FINISHED,
+    APPROVAL_REQUIRED,
+    CHECKPOINT_SAVED,
+    METRIC_UPDATE,
+    TASK_FINISHED,
+    TASK_FAILED
+}

@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CraftRuntime — Agent Orchestration & Trace Console</title>
+  <style>
+    :root { --bg: #0f172a; --panel: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; }
+    * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
+    h1, h2, h3 { margin: 0 0 10px 0; }
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; margin-top: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-top: 10px; }
+    input, textarea { width: 100%; margin-top: 4px; padding: 8px; background: #0b1220; color: var(--text); border: 1px solid var(--border); border-radius: 6px; }
+    button { margin-top: 12px; padding: 8px 14px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; background: var(--accent); color: #0f172a; }
+    button.approve { background: var(--ok); color: #052e16; }
+    button.reject { background: var(--err); color: #fff; margin-left: 8px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #334155; }
+    .pill.RUNNING { background: #0284c7; }
+    .pill.WAITING_APPROVAL { background: var(--warn); color: #111; }
+    .pill.COMPLETED { background: var(--ok); color: #052e16; }
+    .pill.FAILED { background: var(--err); }
+    .event-row { border-left: 3px solid var(--accent); padding: 8px 10px; margin-bottom: 8px; background: #0b1220; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+    .metrics-bar { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+    .metrics-bar strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div style="display:flex; justify-content:space-between; align-items:center;">
+    <div>
+      <h1>CraftRuntime Console</h1>
+      <div class="metrics-bar" id="poolMetrics">Loading Sandbox Warm Pool metrics...</div>
+    </div>
+    <button onclick="refreshAll()">Refresh</button>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h3>Submit PatchCraft Task</h3>
+        <label>Tenant ID</label>
+        <input id="tenantId" value="demo-tenant" />
+        <label>Repository URL</label>
+        <input id="repoUrl" value="https://github.com/iemmmii/PatchCraft.git" />
+        <label>Problem Statement</label>
+        <textarea id="problem" rows="4">Fix OrderService.cancelOrder concurrency bug and add unit tests.</textarea>
+        <label>Token Budget</label>
+        <input id="budget" type="number" value="120000" />
+        <button onclick="submitTask()">Launch Sandboxed Task</button>
+      </div>
+
+      <div class="card" style="margin-top:16px;">
+        <h3>Pending HITL Approvals</h3>
+        <div id="approvals">None</div>
+      </div>
+
+      <div class="card" style="margin-top:16px;">
+        <h3>Tasks</h3>
+        <div id="taskList">No tasks yet.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <h3 id="traceTitle">Live SSE Execution Trace</h3>
+        <span class="pill" id="sseStatus">DISCONNECTED</span>
+      </div>
+      <div id="eventLog" style="margin-top:12px; max-height:70vh; overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <script>
+    let activeStream = null;
+    let selectedTaskId = null;
+
+    async function refreshAll() {
+      const pool = await fetch('/api/system/sandbox-pool').then(r => r.json());
+      document.getElementById('poolMetrics').innerHTML =
+        `Warm Idle: <strong>${pool.warmIdleCount}</strong> | Active Leases: <strong>${pool.activeLeaseCount}/${pool.maxTotal}</strong> | ` +
+        `Warm Hits: <strong>${pool.warmPoolHits}</strong> | Cold Starts: <strong>${pool.coldStarts}</strong> | Reaped: <strong>${pool.totalReaped}</strong>`;
+
+      const tasks = await fetch('/api/tasks').then(r => r.json());
+      const taskHtml = tasks.map(t =>
+        `<div style="padding:8px; border-bottom:1px solid #334155; cursor:pointer;" onclick="selectTask('${t.taskId}')">` +
+        `<div><strong>${t.taskId}</strong> <span class="pill ${t.status}">${t.status}</span></div>` +
+        `<div style="font-size:12px; color:#94a3b8;">Tokens: ${t.tokenUsed}/${t.tokenBudget} | Container: ${t.containerId || '-'}</div></div>`
+      ).join('');
+      document.getElementById('taskList').innerHTML = taskHtml || 'No tasks yet.';
+
+      const approvals = await fetch('/api/approvals/pending').then(r => r.json());
+      const apprHtml = approvals.map(a =>
+        `<div style="padding:8px; border:1px solid #f59e0b; border-radius:6px; margin-bottom:8px;">` +
+        `<div><strong>${a.toolName}</strong> (${a.taskId})</div>` +
+        `<code style="font-size:12px;">${a.commandPreview}</code>` +
+        `<div style="font-size:12px; color:#f59e0b;">${a.riskReason}</div>` +
+        `<button class="approve" onclick="decide('${a.approvalId}', true)">Approve</button>` +
+        `<button class="reject" onclick="decide('${a.approvalId}', false)">Reject</button></div>`
+      ).join('');
+      document.getElementById('approvals').innerHTML = apprHtml || 'No pending approvals.';
+    }
+
+    async function submitTask() {
+      const resp = await fetch('/api/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: document.getElementById('tenantId').value,
+          repoUrl: document.getElementById('repoUrl').value,
+          problemStatement: document.getElementById('problem').value,
+          tokenBudget: Number(document.getElementById('budget').value)
+        })
+      });
+      const task = await resp.json();
+      await refreshAll();
+      selectTask(task.taskId);
+    }
+
+    async function decide(approvalId, approved) {
+      await fetch(`/api/approvals/${approvalId}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approval_id: approvalId, approved, reviewer_id: 'console-user', comment: approved ? 'Approved in console' : 'Rejected in console' })
+      });
+      await refreshAll();
+    }
+
+    function selectTask(taskId) {
+      selectedTaskId = taskId;
+      document.getElementById('traceTitle').textContent = `Live SSE Trace: ${taskId}`;
+      document.getElementById('eventLog').innerHTML = '';
+      if (activeStream) activeStream.close();
+      activeStream = new EventSource(`/api/tasks/${taskId}/events`);
+      document.getElementById('sseStatus').textContent = 'CONNECTED';
+      const types = ['TASK_STARTED','THOUGHT','TOOL_CALL','TOOL_RESULT','OUTPUT_EXTERNALIZED','CONTEXT_COMPACTED','DOOM_LOOP_DETECTED','SUBAGENT_STARTED','SUBAGENT_FINISHED','APPROVAL_REQUIRED','CHECKPOINT_SAVED','TASK_FINISHED','TASK_FAILED'];
+      for (const t of types) {
+        activeStream.addEventListener(t, (ev) => {
+          const div = document.createElement('div');
+          div.className = 'event-row';
+          div.textContent = `#${ev.lastEventId} [${t}]\n${ev.data}`;
+          document.getElementById('eventLog').appendChild(div);
+          refreshAll();
+        });
+      }
+      activeStream.onerror = () => { document.getElementById('sseStatus').textContent = 'RECONNECTING'; };
+    }
+
+    refreshAll();
+    setInterval(refreshAll, 5000);
+  </script>
+</body>
+</html>

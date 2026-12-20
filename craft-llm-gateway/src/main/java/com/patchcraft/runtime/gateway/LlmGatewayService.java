@@ -1,0 +1,154 @@
+package com.patchcraft.runtime.gateway;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.retry.Retry;
+import io.github.resilience4j.retry.RetryConfig;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.Supplier;
+
+/**
+ * Transparent OpenAI-Compatible LLM Gateway enforcing:
+ * 1. Per-tenant Token Bucket rate limiting (HTTP 429)
+ * 2. Per-task atomic Token Budget enforcement (HTTP 402)
+ * 3. Role-based model routing (X-Agent-Role: planner/executor vs subagent/compressor)
+ * 4. Resilience4j CircuitBreaker + Retry + fallback upstream routing
+ * 5. Micrometer/OpenTelemetry token & cache-hit observability counters
+ */
+public class LlmGatewayService {
+    private static final Logger log = LoggerFactory.getLogger(LlmGatewayService.class);
+
+    private final LlmGatewayProperties props;
+    private final RoleBasedModelRouter router;
+    private final TenantTokenBucketLimiter rateLimiter;
+    private final TaskBudgetTracker budgetTracker;
+    private final UpstreamLlmClient upstreamClient;
+    private final CircuitBreaker primaryCircuitBreaker;
+    private final Retry primaryRetry;
+    private final Counter requestCounter;
+    private final Counter fallbackCounter;
+    private final Counter promptTokenCounter;
+    private final Counter completionTokenCounter;
+    private final Counter cachedTokenCounter;
+
+    public LlmGatewayService(
+            LlmGatewayProperties props,
+            RoleBasedModelRouter router,
+            TenantTokenBucketLimiter rateLimiter,
+            TaskBudgetTracker budgetTracker,
+            UpstreamLlmClient upstreamClient,
+            MeterRegistry meterRegistry
+    ) {
+        this.props = props;
+        this.router = router;
+        this.rateLimiter = rateLimiter;
+        this.budgetTracker = budgetTracker;
+        this.upstreamClient = upstreamClient;
+
+        CircuitBreakerConfig cbCfg = CircuitBreakerConfig.custom()
+                .failureRateThreshold(50.0f)
+                .minimumNumberOfCalls(4)
+                .slidingWindowSize(8)
+                .waitDurationInOpenState(Duration.ofSeconds(30))
+                .build();
+        this.primaryCircuitBreaker = CircuitBreaker.of("craft-llm-primary", cbCfg);
+
+        RetryConfig retryCfg = RetryConfig.custom()
+                .maxAttempts(2)
+                .waitDuration(Duration.ofMillis(100))
+                .build();
+        this.primaryRetry = Retry.of("craft-llm-retry", retryCfg);
+
+        this.requestCounter = meterRegistry.counter("craft.llm.requests");
+        this.fallbackCounter = meterRegistry.counter("craft.llm.fallbacks");
+        this.promptTokenCounter = meterRegistry.counter("craft.llm.tokens.prompt");
+        this.completionTokenCounter = meterRegistry.counter("craft.llm.tokens.completion");
+        this.cachedTokenCounter = meterRegistry.counter("craft.llm.tokens.cached");
+    }
+
+    public ProxyResult proxyChatCompletion(
+            String taskId,
+            String tenantId,
+            String agentRole,
+            String authHeader,
+            Map<String, Object> rawRequestBody
+    ) {
+        requestCounter.increment();
+        rateLimiter.checkAndConsume(tenantId);
+        budgetTracker.assertWithinBudget(taskId);
+
+        Map<String, Object> routedBody = new LinkedHashMap<>(rawRequestBody);
+        String requestedModel = rawRequestBody.get("model") instanceof String s ? s : null;
+        String resolvedModel = router.resolveModel(agentRole, requestedModel);
+        routedBody.put("model", resolvedModel);
+
+        String effectiveKey = resolveApiKey(authHeader);
+
+        JsonNode response;
+        boolean usedFallback = false;
+        try {
+            Supplier<JsonNode> call = () -> upstreamClient.chatCompletions(props.getUpstreamBaseUrl(), effectiveKey, routedBody);
+            Supplier<JsonNode> decorated = Retry.decorateSupplier(
+                    primaryRetry,
+                    CircuitBreaker.decorateSupplier(primaryCircuitBreaker, call)
+            );
+            response = decorated.get();
+        } catch (RuntimeException primaryEx) {
+            if (props.getFallbackBaseUrl() != null && !props.getFallbackBaseUrl().isBlank()) {
+                log.warn("Primary LLM upstream failed for task {}, switching to fallback: {}", taskId, primaryEx.getMessage());
+                fallbackCounter.increment();
+                usedFallback = true;
+                response = upstreamClient.chatCompletions(props.getFallbackBaseUrl(), effectiveKey, routedBody);
+            } else {
+                throw primaryEx;
+            }
+        }
+
+        long promptTokens = 0;
+        long completionTokens = 0;
+        long cachedTokens = 0;
+        if (response != null && response.has("usage")) {
+            JsonNode usage = response.get("usage");
+            promptTokens = usage.path("prompt_tokens").asLong(0);
+            completionTokens = usage.path("completion_tokens").asLong(0);
+            cachedTokens = usage.path("prompt_tokens_details").path("cached_tokens").asLong(0);
+            promptTokenCounter.increment(promptTokens);
+            completionTokenCounter.increment(completionTokens);
+            cachedTokenCounter.increment(cachedTokens);
+            budgetTracker.recordUsage(taskId, promptTokens, completionTokens, cachedTokens);
+        }
+
+        return new ProxyResult(response, resolvedModel, usedFallback, promptTokens, completionTokens, cachedTokens);
+    }
+
+    public CircuitBreaker.State getPrimaryCircuitState() {
+        return primaryCircuitBreaker.getState();
+    }
+
+    private String resolveApiKey(String authHeader) {
+        if (props.getApiKey() != null && !props.getApiKey().isBlank()) {
+            return props.getApiKey();
+        }
+        if (authHeader != null && authHeader.startsWith("Bearer ")) {
+            return authHeader.substring("Bearer ".length()).trim();
+        }
+        return "";
+    }
+
+    public record ProxyResult(
+            JsonNode responseBody,
+            String resolvedModel,
+            boolean usedFallback,
+            long promptTokens,
+            long completionTokens,
+            long cachedTokens
+    ) {}
+}

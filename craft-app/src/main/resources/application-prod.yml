@@ -1,0 +1,26 @@
+# Production profile: activate with --spring.profiles.active=prod
+spring:
+  autoconfigure:
+    exclude: []
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DB:craft_runtime}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:craft_root_password}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+
+craft:
+  dispatch:
+    mode: redis
+    command-stream: agent:commands
+  sandbox:
+    enabled: true
+    use-docker-cli: true
+    warm-size: 3
+    max-total: 12
