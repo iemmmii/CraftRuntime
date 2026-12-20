@@ -24,10 +24,11 @@ craft-runtime/
 ## Key Backend Engineering Highlights
 
 1. **Docker Warm Container Pool & Zombie Reaper (`craft-sandbox-pool`)**
-   - `WarmSandboxPool` uses a fair `ReentrantLock` + `Condition` with `creatingCount` and `releasingCount` reservations to enforce a mathematical `maxTotal` ceiling under concurrency (verified via 20-thread stress test), recycle workspaces (`resetWorkspace`), and run a scheduled Reaper (`reapExpiredAndZombieContainers`) that reclaims both expired leases and orphaned containers labeled `managed-by=craft-runtime`.
+   - `WarmSandboxPool` uses a fair `ReentrantLock` + `Condition` with `creatingCount` and `releasingCount` reservations to enforce a mathematical `maxTotal` ceiling under concurrency (verified via 20-thread stress test), performs all blocking Docker CLI health-probe/create/destroy I/O strictly **outside** `lock`, recycles workspaces (`resetWorkspace`), and runs a scheduled Reaper (`reapExpiredAndZombieContainers`) that reclaims both expired leases and orphaned containers labeled `managed-by=craft-runtime`.
    - `ProcessDockerClientAdapter` enforces `--cpus`, `--memory`, `--pids-limit`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--network none`, regex `containerId` validation against flag injection, POSIX `sh -c` Alpine compatibility, and asynchronous bounded stdout draining so hung Docker CLI subprocesses always honor `waitFor` timeouts.
-2. **Event Sourcing, Atomic Concurrency Guards, Redis Stream DLQ & Race-Free SSE Replay (`craft-orchestrator`)**
-   - Every worker event is persisted idempotently via `UNIQUE(task_id, seq_id)` (`agent_event`) inside `PROPAGATION_REQUIRES_NEW` so concurrent duplicate `DataIntegrityViolationException` races and `ConcurrencyFailureException` conflicts recover cleanly without poisoning transactions or polluting DLQ; high-frequency token accounting (`incrementTokenUsage`) and `last_seq_id` advancement use atomic SQL `UPDATE`s (verified under 16/20-thread concurrency integration tests).
+2. **Event Sourcing, Idempotent Task Submission, Atomic Concurrency Guards, Redis Stream DLQ & Race-Free SSE Replay (`craft-orchestrator`)**
+   - `POST /api/tasks` (`Idempotency-Key` header) and `POST /api/webhooks/github` (`X-GitHub-Delivery`) enforce race-safe deduplication via Flyway `V3__task_idempotency_key.sql` (`uk_task_tenant_idem`) inside `REQUIRES_NEW` **before** borrowing a sandbox container (zero wasted containers and zero DB connections held during Docker CLI I/O).
+   - Every worker event is persisted idempotently via `UNIQUE(task_id, seq_id)` (`agent_event`) inside `PROPAGATION_REQUIRES_NEW` so concurrent duplicate `DataIntegrityViolationException` races and `ConcurrencyFailureException` conflicts recover cleanly without poisoning transactions or polluting DLQ; high-frequency token accounting (`incrementTokenUsage`) and `last_seq_id` advancement use atomic SQL `UPDATE`s (verified under 12/16/20-thread concurrency integration tests).
    - `RedisStreamEventConsumer` consumes `agent:events` via Consumer Group with explicit `XACK` and automatic Dead-Letter Queue (`agent:events:dlq`) routing for malformed/poison records.
    - `SseEventBroadcaster` registers subscribers under a per-subscriber lock before loading DB backlog and tracks `lastSentSeqId`, broadcasting strictly post-commit to guarantee zero missed events and zero duplicates on `Last-Event-ID` reconnects.
 3. **Stateless HITL Async Suspend/Resume, Time-Travel Forking & Transactional Outbox (`craft-orchestrator`)**
@@ -81,7 +82,7 @@ Measured live against `craft-app-0.1.0-SNAPSHOT.jar` (Java 17 + Spring Boot 3.3.
 
 | Scenario | Concurrency | Requests | Errors | Throughput (req/s) | P50 (ms) | P95 (ms) | P99 (ms) | Correctness Invariant |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **A. Task Submit + WarmSandboxPool Borrow/Recycle** | 12 | 120 | 0 | **428.6** | 11.15 | 16.40 | 18.38 | Warm Hit Rate **100.0%**, Leaked Containers **0** |
-| **B. Event Sourcing Ingestion + 33% Duplicate Storm** | 16 | 600 (400+200 dup) | 0 | **747.6** | 17.27 | 30.44 | 141.24 | Exact **400/400** persisted rows, **0** dup errors |
-| **C. LLM Gateway Proxy + Atomic Token Accounting** | 16 | 200 | 0 | **206.4** | 27.11 | 638.84 | 654.95 | Exact **100,000 / 100,000** tokens (**0%** lost updates) |
+| **A. Task Submit + WarmSandboxPool Borrow/Recycle** | 12 | 120 | 0 | **532.1** | 9.64 | 13.90 | 25.95 | Warm Hit Rate **100.0%**, Leaked Containers **0** |
+| **B. Event Sourcing Ingestion + 33% Duplicate Storm** | 16 | 600 (400+200 dup) | 0 | **1,042.6** | 12.56 | 22.28 | 96.12 | Exact **400/400** persisted rows, **0** dup errors |
+| **C. LLM Gateway Proxy + Atomic Token Accounting** | 16 | 200 | 0 | **293.7** | 14.59 | 342.93 | 348.89 | Exact **100,000 / 100,000** tokens (**0%** lost updates) |
 | **D. Per-Task Token Budget Hard Guard (HTTP 402)** | 1 | 4 | 0 | — | — | — | — | Exact cutoff `[200, 200, 402, 402]` |
