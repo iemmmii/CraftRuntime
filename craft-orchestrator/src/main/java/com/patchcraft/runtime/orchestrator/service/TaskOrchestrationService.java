@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.beans.factory.annotation.Value;
 import com.patchcraft.runtime.common.contract.*;
 import com.patchcraft.runtime.common.exception.CraftRuntimeException;
+import com.patchcraft.runtime.common.exception.RateLimitExceededException;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
 import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
@@ -49,6 +50,14 @@ import java.util.UUID;
 
 @Service
 public class TaskOrchestrationService {
+    private static final List<TaskStatus> ACTIVE_STATUSES = List.of(
+            TaskStatus.PENDING,
+            TaskStatus.ALLOCATING,
+            TaskStatus.RUNNING,
+            TaskStatus.WAITING_APPROVAL,
+            TaskStatus.RESUMING
+    );
+
     private final AgentTaskRepository taskRepo;
     private final AgentEventRepository eventRepo;
     private final AgentCheckpointRepository checkpointRepo;
@@ -65,6 +74,7 @@ public class TaskOrchestrationService {
     private final String defaultProxyBaseUrl;
     private final String defaultPrimaryModel;
     private final String defaultFastModel;
+    private volatile int maxActiveTasksPerTenant;
     private Clock clock = Clock.systemUTC();
 
     public TaskOrchestrationService(
@@ -82,7 +92,8 @@ public class TaskOrchestrationService {
             PlatformTransactionManager txManager,
             @Value("${craft.llm-gateway.public-base-url:http://localhost:8080/v1}") String defaultProxyBaseUrl,
             @Value("${craft.llm-gateway.primary-model:deepseek/deepseek-chat}") String defaultPrimaryModel,
-            @Value("${craft.llm-gateway.fast-model:deepseek/deepseek-chat}") String defaultFastModel
+            @Value("${craft.llm-gateway.fast-model:deepseek/deepseek-chat}") String defaultFastModel,
+            @Value("${craft.tenant.max-active-tasks:64}") int maxActiveTasksPerTenant
     ) {
         this.taskRepo = taskRepo;
         this.eventRepo = eventRepo;
@@ -103,6 +114,15 @@ public class TaskOrchestrationService {
         this.defaultProxyBaseUrl = defaultProxyBaseUrl;
         this.defaultPrimaryModel = defaultPrimaryModel;
         this.defaultFastModel = defaultFastModel;
+        this.maxActiveTasksPerTenant = Math.max(1, maxActiveTasksPerTenant);
+    }
+
+    public void setMaxActiveTasksPerTenant(int maxActiveTasksPerTenant) {
+        this.maxActiveTasksPerTenant = Math.max(1, maxActiveTasksPerTenant);
+    }
+
+    public int getMaxActiveTasksPerTenant() {
+        return maxActiveTasksPerTenant;
     }
 
     public void setClock(Clock clock) {
@@ -152,6 +172,11 @@ public class TaskOrchestrationService {
             String callbackUrl,
             String idempotencyKey
     ) {
+        String cleanCallback = (callbackUrl != null && !callbackUrl.isBlank()) ? callbackUrl.trim() : null;
+        if (cleanCallback != null) {
+            webhookOutboxService.validateCallbackUrl(cleanCallback);
+        }
+
         String cleanIdem = (idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null;
         if (cleanIdem != null) {
             Optional<AgentTaskEntity> existing = readOnlyTx.execute(
@@ -166,11 +191,12 @@ public class TaskOrchestrationService {
         AgentTaskEntity claimed;
         try {
             claimed = requiresNewTx.execute(status -> {
+                enforceTenantConcurrencyQuota(tenantId);
                 AgentTaskEntity t = new AgentTaskEntity();
                 t.setTaskId(taskId);
                 t.setTenantId(tenantId);
                 t.setRepoUrl(repoUrl);
-                t.setCallbackUrl(callbackUrl != null && !callbackUrl.isBlank() ? callbackUrl.trim() : null);
+                t.setCallbackUrl(cleanCallback);
                 t.setIdempotencyKey(cleanIdem);
                 t.setProblemStatement(problemStatement);
                 t.setStatus(TaskStatus.PENDING);
@@ -461,6 +487,7 @@ public class TaskOrchestrationService {
 
         AgentTaskEntity prepared = requiresNewTx.execute(status -> {
             AgentTaskEntity sourceTask = requireTask(sourceTaskId);
+            enforceTenantConcurrencyQuota(sourceTask.getTenantId());
             AgentCheckpointEntity sourceCkpt = loadCheckpoint(sourceTaskId, checkpointId)
                     .orElseThrow(() -> new CraftRuntimeException("Checkpoint not found: " + checkpointId));
 
@@ -737,6 +764,16 @@ public class TaskOrchestrationService {
                 outboxByStatus,
                 sandboxPool.metrics()
         );
+    }
+
+    private void enforceTenantConcurrencyQuota(String tenantId) {
+        long activeCount = taskRepo.countByTenantIdAndStatusIn(tenantId, ACTIVE_STATUSES);
+        if (activeCount >= maxActiveTasksPerTenant) {
+            throw new RateLimitExceededException(
+                    "Tenant '" + tenantId + "' exceeded max concurrent active tasks (" + maxActiveTasksPerTenant + ")",
+                    10
+            );
+        }
     }
 
     private void transition(AgentTaskEntity task, TaskStatus target) {

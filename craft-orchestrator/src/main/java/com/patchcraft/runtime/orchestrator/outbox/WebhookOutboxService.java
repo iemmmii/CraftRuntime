@@ -8,6 +8,7 @@ import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus;
 import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -33,6 +34,7 @@ public class WebhookOutboxService {
     private final WebhookOutboxRepository outboxRepo;
     private final WebhookDeliveryClient deliveryClient;
     private final ObjectMapper objectMapper;
+    private final WebhookUrlValidator urlValidator;
     private Clock clock = Clock.systemUTC();
 
     public WebhookOutboxService(
@@ -40,9 +42,24 @@ public class WebhookOutboxService {
             WebhookDeliveryClient deliveryClient,
             ObjectMapper objectMapper
     ) {
+        this(outboxRepo, deliveryClient, objectMapper, new WebhookUrlValidator(true));
+    }
+
+    @Autowired
+    public WebhookOutboxService(
+            WebhookOutboxRepository outboxRepo,
+            WebhookDeliveryClient deliveryClient,
+            ObjectMapper objectMapper,
+            WebhookUrlValidator urlValidator
+    ) {
         this.outboxRepo = outboxRepo;
         this.deliveryClient = deliveryClient;
         this.objectMapper = objectMapper;
+        this.urlValidator = urlValidator;
+    }
+
+    public void validateCallbackUrl(String callbackUrl) {
+        urlValidator.validateOrThrow(callbackUrl);
     }
 
     public void setClock(Clock clock) {
@@ -91,8 +108,12 @@ public class WebhookOutboxService {
         return outboxRepo.save(entity);
     }
 
+    /**
+     * Dispatches due outbox callbacks strictly OUTSIDE a wrapping DB transaction so slow external
+     * webhook endpoints never pin HikariCP database connections. Re-validates URL right before HTTP
+     * delivery to block DNS rebinding SSRF attacks.
+     */
     @Scheduled(fixedDelayString = "${craft.outbox.poll-interval-ms:5000}")
-    @Transactional
     public int dispatchDueBatch() {
         Instant now = clock.instant();
         List<WebhookOutboxEntity> due = outboxRepo.findTop50ByStatusInAndNextRetryAtLessThanEqualOrderByNextRetryAtAsc(
@@ -103,6 +124,7 @@ public class WebhookOutboxService {
         for (WebhookOutboxEntity item : due) {
             String idempotencyKey = item.getTaskId() + ":" + item.getEventType();
             try {
+                urlValidator.validateOrThrow(item.getTargetUrl());
                 deliveryClient.postJson(item.getTargetUrl(), item.getPayloadJson(), idempotencyKey);
                 item.setStatus(WebhookOutboxStatus.DELIVERED);
                 item.setDeliveredAt(now);

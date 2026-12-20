@@ -31,6 +31,10 @@ management:
         include: health,info,metrics,prometheus
 
 craft:
+  tenant:
+    max-active-tasks: 64
+  outbox:
+    allow-private-urls: true # set false in prod to block SSRF to loopback/private/metadata IPs
   dispatch:
     mode: memory # switch to 'redis' in prod profile
     command-stream: agent:commands

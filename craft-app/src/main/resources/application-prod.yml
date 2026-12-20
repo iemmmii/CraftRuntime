@@ -18,6 +18,10 @@ spring:
 craft:
   security:
     enabled: true
+  tenant:
+    max-active-tasks: 6
+  outbox:
+    allow-private-urls: false
   dispatch:
     mode: redis
     command-stream: agent:commands

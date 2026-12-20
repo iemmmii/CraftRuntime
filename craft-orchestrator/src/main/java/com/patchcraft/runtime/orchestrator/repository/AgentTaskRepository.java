@@ -10,6 +10,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -33,6 +34,8 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
     );
 
     long countByStatus(TaskStatus status);
+
+    long countByTenantIdAndStatusIn(String tenantId, Collection<TaskStatus> statuses);
 
     @Query("SELECT COALESCE(SUM(t.tokenUsed), 0) FROM AgentTaskEntity t")
     long sumTotalTokensUsed();

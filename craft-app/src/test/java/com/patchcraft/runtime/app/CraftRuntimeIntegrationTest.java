@@ -75,6 +75,7 @@ class CraftRuntimeIntegrationTest {
     @Autowired LlmGatewayProperties llmProps;
     @Autowired WebhookOutboxService outboxService;
     @Autowired com.patchcraft.runtime.gateway.TaskBudgetTracker budgetTracker;
+    @Autowired com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService orchestrationService;
 
     @BeforeEach
     void reset() {
@@ -364,5 +365,82 @@ class CraftRuntimeIntegrationTest {
                                 {"server_name": "bad", "version": "1.0.0", "tools": [{"name": "t1"}]}
                                 """))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void enforcesPerTenantConcurrencyQuotaAndRejectsUnsafeCallbackScheme() throws Exception {
+        int prevLimit = orchestrationService.getMaxActiveTasksPerTenant();
+        orchestrationService.setMaxActiveTasksPerTenant(1);
+        try {
+            // Unsafe callback URL scheme rejected with 400 BEFORE borrowing a sandbox
+            mockMvc.perform(post("/api/tasks")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-quota-a",
+                                      "problemStatement": "Bad scheme test",
+                                      "callbackUrl": "file:///etc/passwd"
+                                    }
+                                    """))
+                    .andExpect(status().isBadRequest());
+
+            // 1st active task for tenant-quota-a succeeds
+            MvcResult firstRes = mockMvc.perform(post("/api/tasks")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-quota-a",
+                                      "problemStatement": "Active task 1"
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            String firstTaskId = objectMapper.readTree(firstRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            // 2nd concurrent active task for tenant-quota-a hits noisy-neighbor cap -> HTTP 429
+            mockMvc.perform(post("/api/tasks")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-quota-a",
+                                      "problemStatement": "Active task 2 blocked"
+                                    }
+                                    """))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(header().exists("Retry-After"))
+                    .andExpect(jsonPath("$.error").value("RATE_LIMIT_EXCEEDED"));
+
+            // Different tenant is completely unaffected -> HTTP 201
+            MvcResult otherRes = mockMvc.perform(post("/api/tasks")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-quota-b",
+                                      "problemStatement": "Fair tenant succeeds"
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            String otherTaskId = objectMapper.readTree(otherRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            // Cancel first task -> quota freed -> tenant-quota-a can submit again!
+            mockMvc.perform(post("/api/tasks/{taskId}/cancel", firstTaskId)).andExpect(status().isOk());
+            mockMvc.perform(post("/api/tasks/{taskId}/cancel", otherTaskId)).andExpect(status().isOk());
+
+            MvcResult retryRes = mockMvc.perform(post("/api/tasks")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-quota-a",
+                                      "problemStatement": "Allowed after release"
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            String retryTaskId = objectMapper.readTree(retryRes.getResponse().getContentAsString()).get("taskId").asText();
+            mockMvc.perform(post("/api/tasks/{taskId}/cancel", retryTaskId)).andExpect(status().isOk());
+        } finally {
+            orchestrationService.setMaxActiveTasksPerTenant(prevLimit);
+        }
     }
 }
