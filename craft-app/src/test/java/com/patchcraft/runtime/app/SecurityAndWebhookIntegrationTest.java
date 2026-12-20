@@ -1,0 +1,152 @@
+package com.patchcraft.runtime.app;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.app.security.JwtTokenService;
+import com.patchcraft.runtime.app.security.TenantAuthFilter;
+import com.patchcraft.runtime.app.web.GitHubWebhookController;
+import com.patchcraft.runtime.common.contract.AgentEvent;
+import com.patchcraft.runtime.common.contract.EventType;
+import com.patchcraft.runtime.common.contract.TaskStatus;
+import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
+import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Map;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class SecurityAndWebhookIntegrationTest {
+
+    @Autowired MockMvc mockMvc;
+    @Autowired ObjectMapper objectMapper;
+    @Autowired JwtTokenService jwtTokenService;
+    @Autowired TenantAuthFilter tenantAuthFilter;
+    @Autowired TaskOrchestrationService orchestrationService;
+
+    @AfterEach
+    void tearDown() {
+        tenantAuthFilter.setSecurityEnabled(false);
+        orchestrationService.setClock(Clock.systemUTC());
+    }
+
+    @Test
+    void jwtFilterEnforces401And403CrossTenantIsolation() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+
+        // 1. Missing token -> 401
+        mockMvc.perform(get("/api/tasks"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"));
+
+        // 2. Tampered token -> 401
+        mockMvc.perform(get("/api/tasks").header(HttpHeaders.AUTHORIZATION, "Bearer invalid.jwt.sig"))
+                .andExpect(status().isUnauthorized());
+
+        String tokenA = jwtTokenService.issueToken("tenant-A", "alice", Set.of("USER"), Duration.ofMinutes(10));
+        String tokenB = jwtTokenService.issueToken("tenant-B", "bob", Set.of("USER"), Duration.ofMinutes(10));
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(10));
+
+        // 3. Tenant A creates a task -> 201
+        MvcResult createRes = mockMvc.perform(post("/api/tasks")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"tenantId": "tenant-A", "problemStatement": "Fix tenant A service"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String taskId = objectMapper.readTree(createRes.getResponse().getContentAsString()).get("taskId").asText();
+
+        // 4. Tenant B tries to read or cancel Tenant A's task -> 403 Forbidden!
+        mockMvc.perform(get("/api/tasks/{taskId}", taskId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
+
+        mockMvc.perform(post("/api/tasks/{taskId}/cancel", taskId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                .andExpect(status().isForbidden());
+
+        // 5. Admin can inspect Tenant A's task -> 200
+        mockMvc.perform(get("/api/tasks/{taskId}", taskId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenantId").value("tenant-A"));
+    }
+
+    @Test
+    void githubWebhookVerifiesHmacSignatureAndTriggersTaskOnMatchingLabel() throws Exception {
+        String payload = """
+                {
+                  "action": "labeled",
+                  "label": {"name": "patchcraft-fix"},
+                  "repository": {
+                    "clone_url": "https://github.com/iemmmii/demo.git",
+                    "owner": {"login": "iemmmii"}
+                  },
+                  "issue": {
+                    "number": 42,
+                    "title": "Fix NPE in OrderService",
+                    "body": "Occurs when order is already cancelled."
+                  }
+                }
+                """;
+        String validSig = "sha256=" + GitHubWebhookController.computeHmacSha256Hex(payload, "craft-dev-webhook-secret");
+
+        // Invalid signature -> 401
+        mockMvc.perform(post("/api/webhooks/github")
+                        .header("X-GitHub-Event", "issues")
+                        .header("X-Hub-Signature-256", "sha256=deadbeef")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isUnauthorized());
+
+        // Valid signature -> 202 Accepted & task launched
+        mockMvc.perform(post("/api/webhooks/github")
+                        .header("X-GitHub-Event", "issues")
+                        .header("X-Hub-Signature-256", validSig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.triggered").value(true))
+                .andExpect(jsonPath("$.issue_number").value(42))
+                .andExpect(jsonPath("$.task_id").isNotEmpty());
+    }
+
+    @Test
+    void staleHitlApprovalExpiresAndCancelsPausedTaskReleasingSandbox() {
+        AgentTaskEntity task = orchestrationService.submitTask(
+                "tenant-exp", "local://repo", "Needs approval", 50_000L, null, null, null);
+        orchestrationService.ingestEvent(new AgentEvent(
+                "1.0", task.getTaskId(), 1, 1, EventType.APPROVAL_REQUIRED, Instant.now(), null,
+                Map.of("approval_id", "appr_stale_1", "checkpoint_id", "ckpt_s1", "command", "git push", "risk_reason", "push")
+        ));
+        assertThat(orchestrationService.getTask(task.getTaskId()).getStatus()).isEqualTo(TaskStatus.WAITING_APPROVAL);
+
+        // Advance clock by 1 hour so approval exceeds 30-min TTL
+        orchestrationService.setClock(Clock.fixed(Instant.now().plus(Duration.ofHours(1)), ZoneOffset.UTC));
+        int expired = orchestrationService.expireStaleApprovalsOlderThan(Duration.ofMinutes(30));
+
+        assertThat(expired).isGreaterThanOrEqualTo(1);
+        assertThat(orchestrationService.getTask(task.getTaskId()).getStatus()).isEqualTo(TaskStatus.CANCELLED);
+    }
+}

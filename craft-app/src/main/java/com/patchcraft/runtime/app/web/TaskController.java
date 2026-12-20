@@ -1,5 +1,6 @@
 package com.patchcraft.runtime.app.web;
 
+import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.contract.PolicyConfig;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
@@ -42,6 +43,7 @@ public class TaskController {
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public AgentTaskEntity submitTask(@Valid @RequestBody SubmitTaskRequest req) {
+        TenantContext.assertTenantAccess(req.tenantId());
         AgentTaskEntity task = orchestrationService.submitTask(
                 req.tenantId(),
                 req.repoUrl(),
@@ -62,7 +64,9 @@ public class TaskController {
 
     @GetMapping("/{taskId}")
     public AgentTaskEntity getTask(@PathVariable String taskId) {
-        return orchestrationService.getTask(taskId);
+        AgentTaskEntity task = orchestrationService.getTask(taskId);
+        TenantContext.assertTenantAccess(task.getTenantId());
+        return task;
     }
 
     @GetMapping("/{taskId}/events/history")
@@ -70,6 +74,7 @@ public class TaskController {
             @PathVariable String taskId,
             @RequestParam(defaultValue = "0") long afterSeqId
     ) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return orchestrationService.getEventsAfter(taskId, afterSeqId);
     }
 
@@ -93,6 +98,7 @@ public class TaskController {
     @PostMapping("/{taskId}/fork")
     @ResponseStatus(HttpStatus.CREATED)
     public AgentTaskEntity forkFromCheckpoint(@PathVariable String taskId, @Valid @RequestBody ForkTaskRequest req) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         AgentTaskEntity forked = orchestrationService.forkFromCheckpoint(
                 taskId, req.checkpointId(), req.overrideInstruction());
         budgetTracker.setBudget(forked.getTaskId(), forked.getTokenBudget());
@@ -101,6 +107,7 @@ public class TaskController {
 
     @PostMapping("/{taskId}/cancel")
     public AgentTaskEntity cancelTask(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return orchestrationService.cancelTask(taskId);
     }
 }

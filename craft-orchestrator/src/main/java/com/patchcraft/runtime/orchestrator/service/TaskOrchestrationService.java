@@ -18,10 +18,13 @@ import com.patchcraft.runtime.orchestrator.sse.SseEventBroadcaster;
 import com.patchcraft.runtime.orchestrator.state.TaskStateMachine;
 import com.patchcraft.runtime.sandbox.SandboxLease;
 import com.patchcraft.runtime.sandbox.WarmSandboxPool;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +41,7 @@ public class TaskOrchestrationService {
     private final CommandDispatcher commandDispatcher;
     private final SseEventBroadcaster sseBroadcaster;
     private final ObjectMapper objectMapper;
+    private Clock clock = Clock.systemUTC();
 
     public TaskOrchestrationService(
             AgentTaskRepository taskRepo,
@@ -57,6 +61,10 @@ public class TaskOrchestrationService {
         this.commandDispatcher = commandDispatcher;
         this.sseBroadcaster = sseBroadcaster;
         this.objectMapper = objectMapper;
+    }
+
+    public void setClock(Clock clock) {
+        this.clock = clock;
     }
 
     @Transactional
@@ -326,6 +334,41 @@ public class TaskOrchestrationService {
             commandDispatcher.dispatch(TaskCommand.cancel(taskId, task.getTenantId()));
         }
         return task;
+    }
+
+    /**
+     * Sweeps stale PENDING HITL approvals older than `timeout`, marking them EXPIRED,
+     * cancelling their paused tasks, and reclaiming held sandbox containers so nothing leaks.
+     */
+    @Scheduled(fixedDelayString = "${craft.approval.sweep-interval-ms:60000}")
+    @Transactional
+    public int expireStaleApprovals() {
+        return expireStaleApprovalsOlderThan(Duration.ofMinutes(30));
+    }
+
+    @Transactional
+    public int expireStaleApprovalsOlderThan(Duration timeout) {
+        Instant cutoff = clock.instant().minus(timeout);
+        List<ApprovalRequestEntity> pending = approvalRepo.findByStatusOrderByCreatedAtAsc("PENDING");
+        int expiredCount = 0;
+        for (ApprovalRequestEntity req : pending) {
+            if (req.getCreatedAt().isBefore(cutoff)) {
+                req.setStatus("EXPIRED");
+                req.setDecidedAt(clock.instant());
+                approvalRepo.save(req);
+
+                taskRepo.findById(req.getTaskId()).ifPresent(task -> {
+                    if (task.getStatus() == TaskStatus.WAITING_APPROVAL) {
+                        transition(task, TaskStatus.CANCELLED);
+                        releaseTaskSandbox(task, false);
+                        taskRepo.save(task);
+                        commandDispatcher.dispatch(TaskCommand.cancel(task.getTaskId(), task.getTenantId()));
+                    }
+                });
+                expiredCount++;
+            }
+        }
+        return expiredCount;
     }
 
     @Transactional(readOnly = true)

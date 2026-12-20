@@ -1,5 +1,6 @@
 package com.patchcraft.runtime.app.web;
 
+import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.exception.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -45,6 +46,14 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Map<String, Object>> handlePoolExhausted(SandboxPoolExhaustedException ex) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
                 "error", "SANDBOX_POOL_EXHAUSTED",
+                "message", ex.getMessage()
+        ));
+    }
+
+    @ExceptionHandler(TenantContext.TenantAccessDeniedException.class)
+    public ResponseEntity<Map<String, Object>> handleForbidden(TenantContext.TenantAccessDeniedException ex) {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                "error", "FORBIDDEN",
                 "message", ex.getMessage()
         ));
     }

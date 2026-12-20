@@ -5,6 +5,8 @@ import com.patchcraft.runtime.gateway.*;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.InMemoryCommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamCommandDispatcher;
+import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamEventConsumer;
+import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.sandbox.DockerClientAdapter;
 import com.patchcraft.runtime.sandbox.ProcessDockerClientAdapter;
 import com.patchcraft.runtime.sandbox.SandboxPoolProperties;
@@ -48,6 +50,20 @@ public class CraftRuntimeConfig {
             @Value("${craft.dispatch.command-stream:agent:commands}") String streamKey
     ) {
         return new RedisStreamCommandDispatcher(redisTemplate, objectMapper, streamKey);
+    }
+
+    @Bean(initMethod = "ensureConsumerGroup")
+    @ConditionalOnProperty(name = "craft.dispatch.mode", havingValue = "redis")
+    public RedisStreamEventConsumer redisStreamEventConsumer(
+            StringRedisTemplate redisTemplate,
+            ObjectMapper objectMapper,
+            TaskOrchestrationService orchestrationService,
+            @Value("${craft.dispatch.event-stream:agent:events}") String eventStreamKey,
+            @Value("${craft.dispatch.event-group:craft-runtime-ingestors}") String group,
+            @Value("${craft.dispatch.consumer-name:ingestor-1}") String consumerName
+    ) {
+        return new RedisStreamEventConsumer(
+                redisTemplate, objectMapper, orchestrationService, eventStreamKey, group, consumerName);
     }
 
     @Bean
