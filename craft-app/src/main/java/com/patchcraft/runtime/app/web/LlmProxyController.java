@@ -104,7 +104,7 @@ public class LlmProxyController {
         }
 
         LlmGatewayService.ProxyResult result = gatewayService.proxyChatCompletion(
-                taskId, effectiveTenantId, agentRole, authHeader, body);
+                taskId, effectiveTenantId, agentRole, authHeader, body, policy.rpmLimit());
 
         if (taskId != null && !taskId.isBlank()) {
             long totalTokens = result.promptTokens() + result.completionTokens();

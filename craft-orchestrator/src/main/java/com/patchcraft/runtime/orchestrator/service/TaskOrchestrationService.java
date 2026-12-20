@@ -511,7 +511,11 @@ public class TaskOrchestrationService {
 
         AgentTaskEntity prepared = requiresNewTx.execute(status -> {
             AgentTaskEntity sourceTask = requireTask(sourceTaskId);
-            enforceTenantGovernance(sourceTask.getTenantId(), null, defaultPrimaryModel);
+            long approvedForkBudget = enforceTenantGovernance(
+                    sourceTask.getTenantId(),
+                    Math.min(sourceTask.getTokenBudget(), tenantPolicyService.getEffectivePolicy(sourceTask.getTenantId()).maxTokenBudgetPerTask()),
+                    defaultPrimaryModel
+            );
             AgentCheckpointEntity sourceCkpt = loadCheckpoint(sourceTaskId, checkpointId)
                     .orElseThrow(() -> new CraftRuntimeException("Checkpoint not found: " + checkpointId));
 
@@ -524,7 +528,7 @@ public class TaskOrchestrationService {
             forked.setStatus(TaskStatus.PENDING);
             forked.setParentTaskId(sourceTaskId);
             forked.setForkedFromCheckpointId(checkpointId);
-            forked.setTokenBudget(sourceTask.getTokenBudget());
+            forked.setTokenBudget(approvedForkBudget);
             taskRepo.save(forked);
 
             String rewrittenStateJson = rewriteCheckpointForFork(

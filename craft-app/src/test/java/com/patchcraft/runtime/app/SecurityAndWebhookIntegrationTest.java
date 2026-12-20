@@ -387,7 +387,7 @@ class SecurityAndWebhookIntegrationTest {
 
         String createdTaskId = null;
         try {
-            // 2. Admin configures strict STARTER policy (maxActiveTasks=1, maxTokenBudget=50000, allowedModels=[deepseek-chat])
+            // 2. Admin configures strict STARTER policy (maxActiveTasks=1, maxTokenBudget=50000, rpmLimit=1, allowedModels=[deepseek-chat])
             mockMvc.perform(put("/api/system/tenants/{id}/policy", tenantId)
                             .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
                             .contentType(MediaType.APPLICATION_JSON)
@@ -397,12 +397,14 @@ class SecurityAndWebhookIntegrationTest {
                                       "enabled": true,
                                       "maxActiveTasks": 1,
                                       "maxTokenBudgetPerTask": 50000,
+                                      "rpmLimit": 1,
                                       "monthlyBudgetUsd": 0.05,
                                       "allowedModels": ["deepseek-chat"]
                                     }
                                     """))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.planTier").value("STARTER"))
+                    .andExpect(jsonPath("$.rpmLimit").value(1))
                     .andExpect(jsonPath("$.maxActiveTasks").value(1));
 
             // 3. Oversized tokenBudget -> 400 Bad Request

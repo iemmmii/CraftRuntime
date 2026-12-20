@@ -110,8 +110,23 @@ public class LlmGatewayService {
             String authHeader,
             Map<String, Object> rawRequestBody
     ) {
+        return proxyChatCompletion(taskId, tenantId, agentRole, authHeader, rawRequestBody, null);
+    }
+
+    public ProxyResult proxyChatCompletion(
+            String taskId,
+            String tenantId,
+            String agentRole,
+            String authHeader,
+            Map<String, Object> rawRequestBody,
+            Integer tenantRpmOverride
+    ) {
         requestCounter.increment();
-        rateLimiter.checkAndConsume(tenantId);
+        if (tenantRpmOverride != null && tenantRpmOverride > 0) {
+            rateLimiter.checkAndConsume(tenantId, tenantRpmOverride);
+        } else {
+            rateLimiter.checkAndConsume(tenantId);
+        }
         budgetTracker.assertWithinBudget(taskId);
 
         Map<String, Object> routedBody = new LinkedHashMap<>(rawRequestBody);

@@ -50,6 +50,11 @@ class LlmGatewayUnitTest {
         // Advance 31s -> 1 token refilled for tenant-1
         now.set(Instant.parse("2026-12-20T12:00:31Z"));
         limiter.checkAndConsume("tenant-1");
+
+        // Dynamic per-tenant RPM override (e.g., Flyway V5 TenantPolicy starter tier rpmLimit=1)
+        limiter.checkAndConsume("tenant-starter", 1);
+        assertThatThrownBy(() -> limiter.checkAndConsume("tenant-starter", 1))
+                .isInstanceOf(RateLimitExceededException.class);
     }
 
     @Test

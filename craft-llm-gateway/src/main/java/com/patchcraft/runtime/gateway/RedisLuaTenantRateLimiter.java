@@ -72,16 +72,23 @@ public class RedisLuaTenantRateLimiter implements TenantRateLimiter {
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public void checkAndConsume(String tenantId) {
+        checkAndConsume(tenantId, (int) capacity);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void checkAndConsume(String tenantId, int rpmOverride) {
         String keySuffix = (tenantId == null || tenantId.isBlank()) ? "anonymous" : tenantId.trim();
         String redisKey = "craft:rl:tenant:" + keySuffix;
+        double effectiveCap = rpmOverride > 0 ? rpmOverride : capacity;
+        double effectiveRefillPerMs = effectiveCap / 60_000.0;
 
         List<Long> result = (List<Long>) redisTemplate.execute(
                 script,
                 List.of(redisKey),
-                String.valueOf(capacity),
-                String.valueOf(refillPerMs),
+                String.valueOf(effectiveCap),
+                String.valueOf(effectiveRefillPerMs),
                 String.valueOf(clock.millis()),
                 String.valueOf(keyTtlMs)
         );

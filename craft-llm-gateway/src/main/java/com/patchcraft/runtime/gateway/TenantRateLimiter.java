@@ -7,4 +7,8 @@ package com.patchcraft.runtime.gateway;
 @FunctionalInterface
 public interface TenantRateLimiter {
     void checkAndConsume(String tenantId);
+
+    default void checkAndConsume(String tenantId, int rpmOverride) {
+        checkAndConsume(tenantId);
+    }
 }

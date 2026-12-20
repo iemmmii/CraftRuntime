@@ -24,10 +24,18 @@ public class TenantTokenBucketLimiter implements TenantRateLimiter {
         this.clock = clock;
     }
 
+    @Override
     public void checkAndConsume(String tenantId) {
+        checkAndConsume(tenantId, (int) capacity);
+    }
+
+    @Override
+    public void checkAndConsume(String tenantId, int rpmOverride) {
         String key = (tenantId == null || tenantId.isBlank()) ? "anonymous" : tenantId;
-        Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(capacity, clock.millis()));
-        long retryAfter = bucket.tryConsume(refillPerSecond, capacity, clock.millis());
+        double effectiveCap = rpmOverride > 0 ? rpmOverride : capacity;
+        double effectiveRefill = effectiveCap / 60.0;
+        Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(effectiveCap, clock.millis()));
+        long retryAfter = bucket.tryConsume(effectiveRefill, effectiveCap, clock.millis());
         if (retryAfter > 0) {
             throw new RateLimitExceededException(key, retryAfter);
         }
@@ -43,6 +51,9 @@ public class TenantTokenBucketLimiter implements TenantRateLimiter {
         }
 
         synchronized long tryConsume(double refillPerSecond, double capacity, long nowMillis) {
+            if (tokens > capacity) {
+                tokens = capacity;
+            }
             if (nowMillis > lastRefillMillis) {
                 double elapsedSec = (nowMillis - lastRefillMillis) / 1000.0;
                 tokens = Math.min(capacity, tokens + elapsedSec * refillPerSecond);
