@@ -141,6 +141,24 @@ public class WebhookOutboxService {
         return outboxRepo.findByTaskIdOrderByCreatedAtAsc(taskId);
     }
 
+    /**
+     * Operator redrive endpoint: resets a DEAD_LETTER or RETRYING outbox record back to PENDING
+     * for immediate asynchronous redelivery.
+     */
+    @Transactional
+    public WebhookOutboxEntity replayDeadLetter(Long outboxId) {
+        WebhookOutboxEntity item = outboxRepo.findById(outboxId)
+                .orElseThrow(() -> new IllegalArgumentException("Outbox record not found: " + outboxId));
+        if (item.getStatus() == WebhookOutboxStatus.DELIVERED) {
+            return item;
+        }
+        item.setStatus(WebhookOutboxStatus.PENDING);
+        item.setRetryCount(0);
+        item.setLastError(null);
+        item.setNextRetryAt(clock.instant());
+        return outboxRepo.save(item);
+    }
+
     private String serialize(Object obj) {
         try {
             return objectMapper.writeValueAsString(obj);

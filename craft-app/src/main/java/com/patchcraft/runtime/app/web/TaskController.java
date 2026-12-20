@@ -2,6 +2,7 @@ package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.contract.PolicyConfig;
+import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
@@ -11,6 +12,7 @@ import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import org.springframework.data.domain.Page;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
@@ -79,6 +81,21 @@ public class TaskController {
                 .map(p -> p.tenantId())
                 .orElse(tenantId);
         return orchestrationService.listTasks(effectiveTenantId);
+    }
+
+    @GetMapping("/search")
+    public Page<AgentTaskEntity> searchTasks(
+            @RequestParam(required = false) String tenantId,
+            @RequestParam(required = false) TaskStatus status,
+            @RequestParam(required = false) String q,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size
+    ) {
+        String effectiveTenantId = TenantContext.current()
+                .filter(p -> !p.isAdmin())
+                .map(p -> p.tenantId())
+                .orElse(tenantId);
+        return orchestrationService.searchTasks(effectiveTenantId, status, q, page, size);
     }
 
     @GetMapping("/{taskId}")

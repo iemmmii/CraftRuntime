@@ -27,6 +27,9 @@ import com.patchcraft.runtime.sandbox.WarmSandboxPool;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -190,12 +193,7 @@ public class TaskOrchestrationService {
         try {
             lease = sandboxPool.borrow(taskId);
         } catch (RuntimeException borrowEx) {
-            requiresNewTx.executeWithoutResult(status -> taskRepo.findById(taskId).ifPresent(t -> {
-                if (!t.getStatus().isTerminal()) {
-                    transition(t, TaskStatus.FAILED);
-                    taskRepo.save(t);
-                }
-            }));
+            markTaskFailedOutOfTx(taskId);
             throw borrowEx;
         }
 
@@ -222,7 +220,13 @@ public class TaskOrchestrationService {
                 new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, effectiveBudget), 3.0, 60),
                 policy != null ? policy : PolicyConfig.defaults()
         );
-        commandDispatcher.dispatch(cmd);
+        try {
+            commandDispatcher.dispatch(cmd);
+        } catch (RuntimeException dispatchEx) {
+            sandboxPool.release(lease.containerId(), false);
+            markTaskFailedOutOfTx(taskId);
+            throw dispatchEx;
+        }
         return runningTask != null ? runningTask : claimed;
     }
 
@@ -449,56 +453,69 @@ public class TaskOrchestrationService {
 
     /**
      * Time-Travel replay: creates a branched child task starting from an existing checkpoint snapshot.
+     * Borrows sandbox strictly OUTSIDE DB transactions and releases it if command dispatch fails.
      */
-    @Transactional
     public AgentTaskEntity forkFromCheckpoint(String sourceTaskId, String checkpointId, String overrideInstruction) {
-        AgentTaskEntity sourceTask = requireTask(sourceTaskId);
-        AgentCheckpointEntity sourceCkpt = loadCheckpoint(sourceTaskId, checkpointId)
-                .orElseThrow(() -> new CraftRuntimeException("Checkpoint not found: " + checkpointId));
-
         String forkedTaskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        AgentTaskEntity forked = new AgentTaskEntity();
-        forked.setTaskId(forkedTaskId);
-        forked.setTenantId(sourceTask.getTenantId());
-        forked.setRepoUrl(sourceTask.getRepoUrl());
-        forked.setProblemStatement(overrideInstruction != null && !overrideInstruction.isBlank()
-                ? overrideInstruction : sourceTask.getProblemStatement());
-        forked.setStatus(TaskStatus.PENDING);
-        forked.setParentTaskId(sourceTaskId);
-        forked.setForkedFromCheckpointId(checkpointId);
-        forked.setTokenBudget(sourceTask.getTokenBudget());
-        taskRepo.save(forked);
-
-        // Clone & rewrite checkpoint JSON for the forked child task so Python workers can resume cleanly
         String newCkptId = "ckpt_fork_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
-        String rewrittenStateJson = rewriteCheckpointForFork(
-                sourceCkpt.getStateJson(),
-                forkedTaskId,
-                newCkptId,
-                sourceCkpt.getCheckpointId(),
-                overrideInstruction
-        );
-        AgentCheckpointEntity cloned = new AgentCheckpointEntity();
-        cloned.setCheckpointId(newCkptId);
-        cloned.setTaskId(forkedTaskId);
-        cloned.setParentCheckpointId(sourceCkpt.getCheckpointId());
-        cloned.setStepCount(sourceCkpt.getStepCount());
-        cloned.setSeqId(0L);
-        cloned.setStatus("RUNNING");
-        cloned.setStateJson(rewrittenStateJson);
-        cloned.setCreatedAt(Instant.now());
-        checkpointRepo.save(cloned);
 
-        transition(forked, TaskStatus.ALLOCATING);
-        SandboxLease lease = sandboxPool.borrow(forkedTaskId);
-        forked.setContainerId(lease.containerId());
-        forked.setLatestCheckpointId(newCkptId);
-        transition(forked, TaskStatus.RUNNING);
-        taskRepo.save(forked);
+        AgentTaskEntity prepared = requiresNewTx.execute(status -> {
+            AgentTaskEntity sourceTask = requireTask(sourceTaskId);
+            AgentCheckpointEntity sourceCkpt = loadCheckpoint(sourceTaskId, checkpointId)
+                    .orElseThrow(() -> new CraftRuntimeException("Checkpoint not found: " + checkpointId));
+
+            AgentTaskEntity forked = new AgentTaskEntity();
+            forked.setTaskId(forkedTaskId);
+            forked.setTenantId(sourceTask.getTenantId());
+            forked.setRepoUrl(sourceTask.getRepoUrl());
+            forked.setProblemStatement(overrideInstruction != null && !overrideInstruction.isBlank()
+                    ? overrideInstruction : sourceTask.getProblemStatement());
+            forked.setStatus(TaskStatus.PENDING);
+            forked.setParentTaskId(sourceTaskId);
+            forked.setForkedFromCheckpointId(checkpointId);
+            forked.setTokenBudget(sourceTask.getTokenBudget());
+            taskRepo.save(forked);
+
+            String rewrittenStateJson = rewriteCheckpointForFork(
+                    sourceCkpt.getStateJson(),
+                    forkedTaskId,
+                    newCkptId,
+                    sourceCkpt.getCheckpointId(),
+                    overrideInstruction
+            );
+            AgentCheckpointEntity cloned = new AgentCheckpointEntity();
+            cloned.setCheckpointId(newCkptId);
+            cloned.setTaskId(forkedTaskId);
+            cloned.setParentCheckpointId(sourceCkpt.getCheckpointId());
+            cloned.setStepCount(sourceCkpt.getStepCount());
+            cloned.setSeqId(0L);
+            cloned.setStatus("RUNNING");
+            cloned.setStateJson(rewrittenStateJson);
+            cloned.setCreatedAt(Instant.now());
+            checkpointRepo.save(cloned);
+            return forked;
+        });
+
+        SandboxLease lease;
+        try {
+            lease = sandboxPool.borrow(forkedTaskId);
+        } catch (RuntimeException borrowEx) {
+            markTaskFailedOutOfTx(forkedTaskId);
+            throw borrowEx;
+        }
+
+        AgentTaskEntity runningFork = requiresNewTx.execute(status -> {
+            AgentTaskEntity t = requireTask(forkedTaskId);
+            transition(t, TaskStatus.ALLOCATING);
+            t.setContainerId(lease.containerId());
+            t.setLatestCheckpointId(newCkptId);
+            transition(t, TaskStatus.RUNNING);
+            return taskRepo.saveAndFlush(t);
+        });
 
         TaskCommand resumeCmd = TaskCommand.resume(
                 forkedTaskId,
-                forked.getTenantId(),
+                prepared.getTenantId(),
                 lease.containerId(),
                 newCkptId,
                 null,
@@ -506,8 +523,24 @@ public class TaskOrchestrationService {
                 LimitsConfig.defaults(),
                 PolicyConfig.defaults()
         );
-        commandDispatcher.dispatch(resumeCmd);
-        return forked;
+        try {
+            commandDispatcher.dispatch(resumeCmd);
+        } catch (RuntimeException dispatchEx) {
+            sandboxPool.release(lease.containerId(), false);
+            markTaskFailedOutOfTx(forkedTaskId);
+            throw dispatchEx;
+        }
+        return runningFork != null ? runningFork : prepared;
+    }
+
+    private void markTaskFailedOutOfTx(String taskId) {
+        requiresNewTx.executeWithoutResult(status -> taskRepo.findById(taskId).ifPresent(t -> {
+            if (!t.getStatus().isTerminal()) {
+                transition(t, TaskStatus.FAILED);
+                taskRepo.save(t);
+                eventPublisher.publishEvent(new TaskTerminalEvent(taskId, TaskStatus.FAILED));
+            }
+        }));
     }
 
     @Transactional
@@ -585,6 +618,20 @@ public class TaskOrchestrationService {
         return tenantId == null || tenantId.isBlank()
                 ? taskRepo.findAll()
                 : taskRepo.findByTenantIdOrderByCreatedAtDesc(tenantId);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<AgentTaskEntity> searchTasks(String tenantId, TaskStatus status, String query, int page, int size) {
+        String cleanTenant = (tenantId != null && !tenantId.isBlank()) ? tenantId.trim() : null;
+        String cleanQuery = (query != null && !query.isBlank()) ? query.trim() : null;
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(100, Math.max(1, size));
+        return taskRepo.searchTasks(
+                cleanTenant,
+                status,
+                cleanQuery,
+                PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAt"))
+        );
     }
 
     @Transactional(readOnly = true)

@@ -60,6 +60,16 @@ public class RegistryAndMetricsController {
         return outboxService.listRecent();
     }
 
+    @PostMapping("/api/system/outbox/{outboxId}/replay")
+    public WebhookOutboxEntity replayOutboxDeadLetter(@PathVariable Long outboxId) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to replay dead-letter outbox entries");
+            }
+        });
+        return outboxService.replayDeadLetter(outboxId);
+    }
+
     @GetMapping("/api/system/analytics")
     public SystemAnalyticsSnapshot systemAnalytics() {
         TenantContext.current().ifPresent(principal -> {

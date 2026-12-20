@@ -252,6 +252,15 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(jsonPath("$.info.title").value("CraftRuntime Control Plane API"))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("/api/tasks")))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("/v1/chat/completions")));
+
+        // 10. Verify paginated & filtered task search API
+        mockMvc.perform(get("/api/tasks/search")
+                        .param("tenantId", "tenant-alpha")
+                        .param("status", "COMPLETED")
+                        .param("q", "OrderService"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].taskId").value(taskId))
+                .andExpect(jsonPath("$.totalElements").value(1));
     }
 
     @Test

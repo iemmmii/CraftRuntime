@@ -109,5 +109,12 @@ class WebhookOutboxServiceTest {
         assertThat(item.getStatus()).isEqualTo(WebhookOutboxStatus.DEAD_LETTER);
         assertThat(item.getRetryCount()).isEqualTo(3);
         assertThat(item.getLastError()).contains("Connection refused");
+
+        // Operator replays dead-letter entry -> resets to PENDING and retryCount=0
+        when(repo.findById(42L)).thenReturn(java.util.Optional.of(item));
+        WebhookOutboxEntity replayed = service.replayDeadLetter(42L);
+        assertThat(replayed.getStatus()).isEqualTo(WebhookOutboxStatus.PENDING);
+        assertThat(replayed.getRetryCount()).isZero();
+        assertThat(replayed.getLastError()).isNull();
     }
 }

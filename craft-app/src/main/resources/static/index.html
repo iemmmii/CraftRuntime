@@ -75,6 +75,16 @@
 
       <div class="card" style="margin-top:14px;">
         <h3>Tasks</h3>
+        <div style="display:flex; gap:6px; margin-bottom:8px;">
+          <input id="taskQuery" placeholder="Search taskId / problem..." oninput="refreshAll()" style="margin-top:0; flex:1;" />
+          <select id="taskStatusFilter" onchange="refreshAll()" style="background:#090f1d; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px; font-size:12px;">
+            <option value="">All</option>
+            <option value="RUNNING">RUNNING</option>
+            <option value="WAITING_APPROVAL">WAITING_APPROVAL</option>
+            <option value="COMPLETED">COMPLETED</option>
+            <option value="FAILED">FAILED</option>
+          </select>
+        </div>
         <div id="taskList">No tasks yet.</div>
       </div>
 
@@ -108,14 +118,21 @@
     let selectedTaskId = null;
 
     async function refreshAll() {
-      const [pool, tasks, approvals, mcps, outbox, analytics] = await Promise.all([
+      const qVal = (document.getElementById('taskQuery')?.value || '').trim();
+      const statusVal = document.getElementById('taskStatusFilter')?.value || '';
+      const taskUrl = (qVal || statusVal)
+        ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}`
+        : '/api/tasks';
+
+      const [pool, tasksResp, approvals, mcps, outbox, analytics] = await Promise.all([
         fetch('/api/system/sandbox-pool').then(r => r.json()),
-        fetch('/api/tasks').then(r => r.json()),
+        fetch(taskUrl).then(r => r.json()),
         fetch('/api/approvals/pending').then(r => r.json()),
         fetch('/api/registry/mcp').then(r => r.json()),
         fetch('/api/system/outbox').then(r => r.ok ? r.json() : []),
         fetch('/api/system/analytics').then(r => r.ok ? r.json() : null)
       ]);
+      const tasks = Array.isArray(tasksResp) ? tasksResp : (tasksResp.content || []);
 
       const extraKpi = analytics
         ? ` | Tasks: <strong>${analytics.totalTasks}</strong> | Events: <strong>${analytics.totalEvents}</strong> | Tokens: <strong>${analytics.totalTokensUsed.toLocaleString()}</strong>`
@@ -151,8 +168,14 @@
       document.getElementById('outboxList').innerHTML = outbox.map(o =>
         `<div style="padding:6px 0; border-bottom:1px solid var(--border);">` +
         `<strong>${o.taskId}</strong> <span class="pill ${o.status}">${o.status}</span>` +
+        (o.status === 'DEAD_LETTER' ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="replayOutbox(${o.id})">Replay</button>` : '') +
         `<div style="font-size:11px; color:var(--muted);">${o.eventType} -> ${o.targetUrl} (retries: ${o.retryCount}/${o.maxRetries})</div></div>`
       ).join('') || 'No webhook deliveries queued.';
+    }
+
+    async function replayOutbox(outboxId) {
+      await fetch(`/api/system/outbox/${outboxId}/replay`, { method: 'POST' });
+      await refreshAll();
     }
 
     async function submitTask() {
