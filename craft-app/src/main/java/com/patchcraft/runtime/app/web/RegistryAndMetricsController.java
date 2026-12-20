@@ -14,6 +14,7 @@ import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 public class RegistryAndMetricsController {
@@ -37,6 +38,11 @@ public class RegistryAndMetricsController {
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
     public McpRegistryEntity registerMcp(@RequestBody String manifestJson) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to register global MCP manifests");
+            }
+        });
         return registryService.registerManifest(manifestJson);
     }
 
@@ -47,6 +53,11 @@ public class RegistryAndMetricsController {
 
     @GetMapping("/api/system/sandbox-pool")
     public SandboxPoolMetrics sandboxPoolMetrics() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect sandbox pool metrics");
+            }
+        });
         return sandboxPool.metrics();
     }
 
@@ -78,5 +89,22 @@ public class RegistryAndMetricsController {
             }
         });
         return orchestrationService.getSystemAnalytics();
+    }
+
+    @PostMapping("/api/system/watchdog/sweep")
+    public Map<String, Object> triggerWatchdogSweep() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to trigger watchdog sweep");
+            }
+        });
+        int staleTasks = orchestrationService.recoverStaleActiveTasks();
+        int expiredApprovals = orchestrationService.expireStaleApprovals();
+        int reapedContainers = sandboxPool.reapExpiredAndZombieContainers();
+        return Map.of(
+                "staleTasksRecovered", staleTasks,
+                "expiredApprovalsCancelled", expiredApprovals,
+                "containersReaped", reapedContainers
+        );
     }
 }

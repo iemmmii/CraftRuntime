@@ -799,25 +799,31 @@ public class TaskOrchestrationService {
         }
         int recovered = 0;
         for (AgentTaskEntity candidate : stale) {
-            Boolean didRecover = requiresNewTx.execute(status -> {
-                Optional<AgentTaskEntity> freshOpt = taskRepo.findById(candidate.getTaskId());
-                if (freshOpt.isEmpty()) {
-                    return false;
-                }
-                AgentTaskEntity fresh = freshOpt.get();
-                if (!WATCHDOG_RECOVERABLE_STATUSES.contains(fresh.getStatus())
-                        || !fresh.getUpdatedAt().isBefore(cutoff)) {
-                    return false;
-                }
-                transition(fresh, TaskStatus.FAILED);
-                taskRepo.save(fresh);
-                webhookOutboxService.enqueueWithinTransaction(
-                        fresh,
-                        "TASK_FAILED",
-                        Map.of("reason", "WATCHDOG_STALE_TASK_TIMEOUT", "timeout_minutes", staleTaskTimeoutMinutes)
-                );
-                return true;
-            });
+            Boolean didRecover;
+            try {
+                didRecover = requiresNewTx.execute(status -> {
+                    Optional<AgentTaskEntity> freshOpt = taskRepo.findById(candidate.getTaskId());
+                    if (freshOpt.isEmpty()) {
+                        return false;
+                    }
+                    AgentTaskEntity fresh = freshOpt.get();
+                    if (!WATCHDOG_RECOVERABLE_STATUSES.contains(fresh.getStatus())
+                            || !fresh.getUpdatedAt().isBefore(cutoff)) {
+                        return false;
+                    }
+                    transition(fresh, TaskStatus.FAILED);
+                    taskRepo.saveAndFlush(fresh);
+                    webhookOutboxService.enqueueWithinTransaction(
+                            fresh,
+                            "TASK_FAILED",
+                            Map.of("reason", "WATCHDOG_STALE_TASK_TIMEOUT", "timeout_minutes", staleTaskTimeoutMinutes)
+                    );
+                    return true;
+                });
+            } catch (ConcurrencyFailureException ignored) {
+                // Another replica concurrently updated or recovered this task; skip safely and continue sweep
+                continue;
+            }
             if (Boolean.TRUE.equals(didRecover)) {
                 releaseTaskSandbox(candidate, false);
                 eventPublisher.publishEvent(new TaskTerminalEvent(candidate.getTaskId(), TaskStatus.FAILED));

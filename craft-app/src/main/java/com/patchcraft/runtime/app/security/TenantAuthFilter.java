@@ -120,6 +120,11 @@ public class TenantAuthFilter extends OncePerRequestFilter {
     private void writeUnauthorized(HttpServletResponse response, String message) throws IOException {
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-        response.getWriter().write("{\"error\":\"UNAUTHORIZED\",\"message\":\"" + message.replace("\"", "'") + "\"}");
+        String safe = (message == null ? "Unauthorized" : message)
+                .replace("\\", "\\\\")
+                .replace("\"", "'")
+                .replace("\r", " ")
+                .replace("\n", " ");
+        response.getWriter().write("{\"error\":\"UNAUTHORIZED\",\"message\":\"" + safe + "\"}");
     }
 }

@@ -2,11 +2,15 @@ package com.patchcraft.runtime.app.web;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.patchcraft.runtime.app.security.TenantContext;
+import com.patchcraft.runtime.gateway.LlmGatewayProperties;
 import com.patchcraft.runtime.gateway.LlmGatewayService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -18,11 +22,42 @@ import java.util.Map;
 @RequestMapping("/v1")
 public class LlmProxyController {
     private final LlmGatewayService gatewayService;
+    private final LlmGatewayProperties gatewayProperties;
     private final TaskOrchestrationService orchestrationService;
 
-    public LlmProxyController(LlmGatewayService gatewayService, TaskOrchestrationService orchestrationService) {
+    public LlmProxyController(
+            LlmGatewayService gatewayService,
+            LlmGatewayProperties gatewayProperties,
+            TaskOrchestrationService orchestrationService
+    ) {
         this.gatewayService = gatewayService;
+        this.gatewayProperties = gatewayProperties;
         this.orchestrationService = orchestrationService;
+    }
+
+    @GetMapping("/models")
+    public Map<String, Object> listModels() {
+        List<Map<String, Object>> models = new ArrayList<>();
+        String primary = gatewayProperties.getPrimaryModel();
+        String fast = gatewayProperties.getFastModel();
+        models.add(Map.of(
+                "id", primary,
+                "object", "model",
+                "owned_by", "craft-runtime",
+                "craft_role", "primary"
+        ));
+        if (fast != null && !fast.isBlank() && !fast.equals(primary)) {
+            models.add(Map.of(
+                    "id", fast,
+                    "object", "model",
+                    "owned_by", "craft-runtime",
+                    "craft_role", "fast"
+            ));
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("object", "list");
+        body.put("data", models);
+        return body;
     }
 
     @PostMapping("/chat/completions")

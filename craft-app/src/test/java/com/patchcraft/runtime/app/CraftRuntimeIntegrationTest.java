@@ -262,6 +262,19 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content[0].taskId").value(taskId))
                 .andExpect(jsonPath("$.totalElements").value(1));
+
+        // 11. Verify OpenAI-compatible GET /v1/models discovery & admin watchdog sweep endpoint
+        mockMvc.perform(get("/v1/models"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.object").value("list"))
+                .andExpect(jsonPath("$.data[0].id").value("deepseek-primary"))
+                .andExpect(jsonPath("$.data[1].id").value("deepseek-fast"));
+
+        mockMvc.perform(post("/api/system/watchdog/sweep"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.staleTasksRecovered").isNumber())
+                .andExpect(jsonPath("$.expiredApprovalsCancelled").isNumber())
+                .andExpect(jsonPath("$.containersReaped").isNumber());
     }
 
     @Test
