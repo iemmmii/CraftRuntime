@@ -6,6 +6,8 @@ import com.patchcraft.runtime.common.contract.*;
 import com.patchcraft.runtime.gateway.LlmGatewayProperties;
 import com.patchcraft.runtime.gateway.UpstreamLlmClient;
 import com.patchcraft.runtime.orchestrator.dispatch.InMemoryCommandDispatcher;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookDeliveryClient;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -35,9 +37,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class CraftRuntimeIntegrationTest {
 
     static final AtomicBoolean FAIL_PRIMARY_UPSTREAM = new AtomicBoolean(false);
+    static final java.util.concurrent.CopyOnWriteArrayList<String> DELIVERED_WEBHOOK_KEYS = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     @TestConfiguration
     static class StubLlmConfig {
+        @Bean
+        @Primary
+        WebhookDeliveryClient stubWebhookDeliveryClient() {
+            return (targetUrl, payloadJson, idempotencyKey) -> DELIVERED_WEBHOOK_KEYS.add(idempotencyKey);
+        }
+
         @Bean
         @Primary
         UpstreamLlmClient stubUpstreamLlmClient(ObjectMapper mapper) {
@@ -64,10 +73,12 @@ class CraftRuntimeIntegrationTest {
     @Autowired ObjectMapper objectMapper;
     @Autowired InMemoryCommandDispatcher dispatcher;
     @Autowired LlmGatewayProperties llmProps;
+    @Autowired WebhookOutboxService outboxService;
 
     @BeforeEach
     void reset() {
         dispatcher.clear();
+        DELIVERED_WEBHOOK_KEYS.clear();
         FAIL_PRIMARY_UPSTREAM.set(false);
         llmProps.setPrimaryModel("deepseek-primary");
         llmProps.setFastModel("deepseek-fast");
@@ -84,7 +95,8 @@ class CraftRuntimeIntegrationTest {
                                   "tenantId": "tenant-alpha",
                                   "repoUrl": "https://github.com/iemmmii/PatchCraft.git",
                                   "problemStatement": "Fix race condition in OrderService",
-                                  "tokenBudget": 50000
+                                  "tokenBudget": 50000,
+                                  "callbackUrl": "https://hooks.internal.test/task-done"
                                 }
                                 """))
                 .andExpect(status().isCreated())
@@ -171,6 +183,15 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("COMPLETED"))
                 .andExpect(jsonPath("$.tokenUsed").value(1500));
+
+        // 5b. Transactional Outbox enqueued atomically with TASK_FINISHED and delivers cleanly
+        outboxService.dispatchDueBatch();
+        assertThat(DELIVERED_WEBHOOK_KEYS).contains(taskId + ":TASK_FINISHED");
+        mockMvc.perform(get("/api/tasks/{taskId}/outbox", taskId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].status").value("DELIVERED"))
+                .andExpect(jsonPath("$[0].targetUrl").value("https://hooks.internal.test/task-done"));
 
         // 6. Illegal transition on terminal COMPLETED task -> HTTP 409 Conflict
         AgentEvent illegalEv = new AgentEvent("1.0", taskId, 4, 4, EventType.APPROVAL_REQUIRED, Instant.now(), null, Map.of());

@@ -71,6 +71,7 @@ public class GitHubWebhookController {
         int issueNumber = root.path("issue").path("number").asInt(0);
         String title = root.path("issue").path("title").asText("");
         String body = root.path("issue").path("body").asText("");
+        String commentsUrl = root.path("issue").path("comments_url").asText(null);
 
         String problemStatement = "GitHub Issue #" + issueNumber + ": " + title + "\n\n" + body;
         AgentTaskEntity task = orchestrationService.submitTask(
@@ -80,7 +81,8 @@ public class GitHubWebhookController {
                 120_000L,
                 "http://localhost:8080/v1",
                 "deepseek/deepseek-chat",
-                null
+                null,
+                commentsUrl
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
 

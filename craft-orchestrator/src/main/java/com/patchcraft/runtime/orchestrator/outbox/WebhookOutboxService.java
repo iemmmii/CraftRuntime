@@ -1,0 +1,151 @@
+package com.patchcraft.runtime.orchestrator.outbox;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
+import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
+import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus;
+import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Implements the Transactional Outbox Pattern:
+ * 1. Enqueues callback events inside the exact DB transaction updating AgentTask terminal status.
+ * 2. Asynchronously polls due outbox entries, posts with `X-Craft-Idempotency-Key`,
+ *    retries transient failures with capped exponential backoff, and routes exhausted records to DEAD_LETTER.
+ */
+@Service
+public class WebhookOutboxService {
+    private static final Logger log = LoggerFactory.getLogger(WebhookOutboxService.class);
+    private static final long BASE_BACKOFF_SECONDS = 5L;
+    private static final long MAX_BACKOFF_SECONDS = 300L;
+
+    private final WebhookOutboxRepository outboxRepo;
+    private final WebhookDeliveryClient deliveryClient;
+    private final ObjectMapper objectMapper;
+    private Clock clock = Clock.systemUTC();
+
+    public WebhookOutboxService(
+            WebhookOutboxRepository outboxRepo,
+            WebhookDeliveryClient deliveryClient,
+            ObjectMapper objectMapper
+    ) {
+        this.outboxRepo = outboxRepo;
+        this.deliveryClient = deliveryClient;
+        this.objectMapper = objectMapper;
+    }
+
+    public void setClock(Clock clock) {
+        this.clock = clock;
+    }
+
+    /**
+     * Participates in caller's transaction: atomic with AgentTaskEntity terminal transition.
+     */
+    @Transactional
+    public WebhookOutboxEntity enqueueWithinTransaction(
+            AgentTaskEntity task,
+            String eventType,
+            Map<String, Object> details
+    ) {
+        if (task.getCallbackUrl() == null || task.getCallbackUrl().isBlank()) {
+            return null;
+        }
+        if (outboxRepo.existsByTaskIdAndEventType(task.getTaskId(), eventType)) {
+            return null;
+        }
+
+        Instant now = clock.instant();
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        envelope.put("task_id", task.getTaskId());
+        envelope.put("tenant_id", task.getTenantId());
+        envelope.put("event_type", eventType);
+        envelope.put("status", task.getStatus().name());
+        envelope.put("token_used", task.getTokenUsed());
+        envelope.put("cost_usd", task.getCostUsd());
+        envelope.put("timestamp", now.toString());
+        if (details != null && !details.isEmpty()) {
+            envelope.put("details", details);
+        }
+
+        WebhookOutboxEntity entity = new WebhookOutboxEntity();
+        entity.setTaskId(task.getTaskId());
+        entity.setEventType(eventType);
+        entity.setTargetUrl(task.getCallbackUrl());
+        entity.setPayloadJson(serialize(envelope));
+        entity.setStatus(WebhookOutboxStatus.PENDING);
+        entity.setRetryCount(0);
+        entity.setMaxRetries(5);
+        entity.setCreatedAt(now);
+        entity.setNextRetryAt(now);
+        return outboxRepo.save(entity);
+    }
+
+    @Scheduled(fixedDelayString = "${craft.outbox.poll-interval-ms:5000}")
+    @Transactional
+    public int dispatchDueBatch() {
+        Instant now = clock.instant();
+        List<WebhookOutboxEntity> due = outboxRepo.findTop50ByStatusInAndNextRetryAtLessThanEqualOrderByNextRetryAtAsc(
+                List.of(WebhookOutboxStatus.PENDING, WebhookOutboxStatus.RETRYING),
+                now
+        );
+        int deliveredCount = 0;
+        for (WebhookOutboxEntity item : due) {
+            String idempotencyKey = item.getTaskId() + ":" + item.getEventType();
+            try {
+                deliveryClient.postJson(item.getTargetUrl(), item.getPayloadJson(), idempotencyKey);
+                item.setStatus(WebhookOutboxStatus.DELIVERED);
+                item.setDeliveredAt(now);
+                item.setLastError(null);
+                outboxRepo.save(item);
+                deliveredCount++;
+            } catch (Exception ex) {
+                int nextAttempt = item.getRetryCount() + 1;
+                item.setRetryCount(nextAttempt);
+                String errMsg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+                item.setLastError(errMsg.length() > 500 ? errMsg.substring(0, 500) : errMsg);
+
+                if (nextAttempt >= item.getMaxRetries()) {
+                    log.error("Outbox delivery {} exhausted {} retries; moving to DEAD_LETTER", item.getId(), item.getMaxRetries());
+                    item.setStatus(WebhookOutboxStatus.DEAD_LETTER);
+                } else {
+                    long backoffSec = Math.min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (1L << (nextAttempt - 1)));
+                    item.setStatus(WebhookOutboxStatus.RETRYING);
+                    item.setNextRetryAt(now.plusSeconds(backoffSec));
+                    log.warn("Outbox delivery {} failed (attempt {}/{}); retrying in {}s",
+                            item.getId(), nextAttempt, item.getMaxRetries(), backoffSec);
+                }
+                outboxRepo.save(item);
+            }
+        }
+        return deliveredCount;
+    }
+
+    @Transactional(readOnly = true)
+    public List<WebhookOutboxEntity> listRecent() {
+        return outboxRepo.findTop20ByOrderByCreatedAtDesc();
+    }
+
+    @Transactional(readOnly = true)
+    public List<WebhookOutboxEntity> listForTask(String taskId) {
+        return outboxRepo.findByTaskIdOrderByCreatedAtAsc(taskId);
+    }
+
+    private String serialize(Object obj) {
+        try {
+            return objectMapper.writeValueAsString(obj);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Failed to serialize webhook outbox payload", e);
+        }
+    }
+}

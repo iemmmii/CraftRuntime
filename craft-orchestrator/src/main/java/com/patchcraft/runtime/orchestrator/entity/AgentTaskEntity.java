@@ -21,6 +21,9 @@ public class AgentTaskEntity {
     @Column(name = "repo_url", length = 512)
     private String repoUrl;
 
+    @Column(name = "callback_url", length = 512)
+    private String callbackUrl;
+
     @Column(name = "problem_statement", nullable = false, columnDefinition = "TEXT")
     private String problemStatement;
 
@@ -80,6 +83,8 @@ public class AgentTaskEntity {
     public void setTenantId(String tenantId) { this.tenantId = tenantId; }
     public String getRepoUrl() { return repoUrl; }
     public void setRepoUrl(String repoUrl) { this.repoUrl = repoUrl; }
+    public String getCallbackUrl() { return callbackUrl; }
+    public void setCallbackUrl(String callbackUrl) { this.callbackUrl = callbackUrl; }
     public String getProblemStatement() { return problemStatement; }
     public void setProblemStatement(String problemStatement) { this.problemStatement = problemStatement; }
     public TaskStatus getStatus() { return status; }

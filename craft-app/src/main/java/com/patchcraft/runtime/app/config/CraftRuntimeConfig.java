@@ -6,6 +6,8 @@ import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.InMemoryCommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamCommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamEventConsumer;
+import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClient;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.sandbox.DockerClientAdapter;
 import com.patchcraft.runtime.sandbox.ProcessDockerClientAdapter;
@@ -88,6 +90,12 @@ public class CraftRuntimeConfig {
     @ConditionalOnMissingBean
     public CommandDispatcher commandDispatcher() {
         return new InMemoryCommandDispatcher();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public WebhookDeliveryClient webhookDeliveryClient() {
+        return new RestClientWebhookDeliveryClient();
     }
 
     @Bean

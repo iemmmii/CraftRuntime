@@ -13,6 +13,7 @@ import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.ApprovalRequestEntity;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.repository.AgentCheckpointRepository;
 import com.patchcraft.runtime.orchestrator.repository.AgentEventRepository;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
@@ -43,6 +44,7 @@ public class TaskOrchestrationService {
     private final WarmSandboxPool sandboxPool;
     private final CommandDispatcher commandDispatcher;
     private final SseEventBroadcaster sseBroadcaster;
+    private final WebhookOutboxService webhookOutboxService;
     private final ObjectMapper objectMapper;
     private final String defaultProxyBaseUrl;
     private final String defaultPrimaryModel;
@@ -57,6 +59,7 @@ public class TaskOrchestrationService {
             WarmSandboxPool sandboxPool,
             CommandDispatcher commandDispatcher,
             SseEventBroadcaster sseBroadcaster,
+            WebhookOutboxService webhookOutboxService,
             ObjectMapper objectMapper,
             @Value("${craft.llm-gateway.public-base-url:http://localhost:8080/v1}") String defaultProxyBaseUrl,
             @Value("${craft.llm-gateway.primary-model:deepseek/deepseek-chat}") String defaultPrimaryModel,
@@ -69,6 +72,7 @@ public class TaskOrchestrationService {
         this.sandboxPool = sandboxPool;
         this.commandDispatcher = commandDispatcher;
         this.sseBroadcaster = sseBroadcaster;
+        this.webhookOutboxService = webhookOutboxService;
         this.objectMapper = objectMapper;
         this.defaultProxyBaseUrl = defaultProxyBaseUrl;
         this.defaultPrimaryModel = defaultPrimaryModel;
@@ -89,11 +93,26 @@ public class TaskOrchestrationService {
             String primaryModel,
             PolicyConfig policy
     ) {
+        return submitTask(tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl, primaryModel, policy, null);
+    }
+
+    @Transactional
+    public AgentTaskEntity submitTask(
+            String tenantId,
+            String repoUrl,
+            String problemStatement,
+            Long tokenBudget,
+            String llmProxyBaseUrl,
+            String primaryModel,
+            PolicyConfig policy,
+            String callbackUrl
+    ) {
         String taskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         AgentTaskEntity task = new AgentTaskEntity();
         task.setTaskId(taskId);
         task.setTenantId(tenantId);
         task.setRepoUrl(repoUrl);
+        task.setCallbackUrl(callbackUrl != null && !callbackUrl.isBlank() ? callbackUrl.trim() : null);
         task.setProblemStatement(problemStatement);
         task.setStatus(TaskStatus.PENDING);
         task.setTokenBudget(tokenBudget != null && tokenBudget > 0 ? tokenBudget : 120_000L);
@@ -184,6 +203,7 @@ public class TaskOrchestrationService {
                 applyMetricsFromPayload(task, payload);
                 transition(task, TaskStatus.COMPLETED);
                 releaseTaskSandbox(task, true);
+                webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FINISHED.name(), payload);
             }
             case TASK_FAILED -> {
                 applyMetricsFromPayload(task, payload);
@@ -191,6 +211,7 @@ public class TaskOrchestrationService {
                     transition(task, TaskStatus.FAILED);
                 }
                 releaseTaskSandbox(task, false);
+                webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FAILED.name(), payload);
             }
             default -> {
                 // THOUGHT / TOOL_CALL / TOOL_RESULT / CONTEXT_COMPACTED / DOOM_LOOP_DETECTED / SUBAGENT_*

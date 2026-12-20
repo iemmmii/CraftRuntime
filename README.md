@@ -30,10 +30,11 @@ craft-runtime/
    - Every worker event is persisted idempotently via `UNIQUE(task_id, seq_id)` (`agent_event`) while `AgentTaskEntity` uses JPA `@Version` optimistic locking and a strict directed `TaskStateMachine`.
    - `RedisStreamEventConsumer` consumes `agent:events` via Consumer Group with explicit `XACK` and automatic Dead-Letter Queue (`agent:events:dlq`) routing for malformed/poison records.
    - `SseEventBroadcaster` registers subscribers under a per-subscriber lock before loading DB backlog and tracks `lastSentSeqId`, guaranteeing zero missed events and zero duplicates on `Last-Event-ID` reconnects.
-3. **Stateless HITL Async Suspend/Resume & Time-Travel Forking (`craft-orchestrator`)**
+3. **Stateless HITL Async Suspend/Resume, Time-Travel Forking & Transactional Outbox (`craft-orchestrator`)**
    - High-risk worker commands emit `APPROVAL_REQUIRED` + `CheckpointState`, moving the task to `WAITING_APPROVAL` while the Python worker exits immediately (zero blocked worker threads) + scheduled approval expiry sweeper.
    - Approving via `POST /api/approvals/{approvalId}/decision` transitions `WAITING_APPROVAL -> RESUMING` and dispatches a `RESUME` `TaskCommand` to any idle worker.
    - `POST /api/tasks/{taskId}/fork` clones any historical checkpoint (`parent_checkpoint_id` DAG), rewriting `task_id`/`status`/`seq_id`/override instruction cleanly for Time-Travel debugging.
+   - **Transactional Outbox (`V2__webhook_outbox.sql`)**: terminal task transitions (`TASK_FINISHED`/`TASK_FAILED`) atomically enqueue idempotent webhook callbacks (`uk_outbox_task_event`) in the same DB transaction, delivered asynchronously with `X-Craft-Idempotency-Key`, exponential backoff retries, and `DEAD_LETTER` isolation.
 4. **OpenAI-Compatible LLM Proxy Gateway (`craft-llm-gateway`)**
    - `POST /v1/chat/completions` inspects `X-Task-Id`, `X-Tenant-Id`, and `X-Agent-Role` to perform role-based routing (`compressor`/`subagent` -> fast model; `planner`/`executor` -> primary model), per-tenant Token Bucket rate limiting (`HTTP 429`), per-task atomic token budget enforcement (`HTTP 402`), and Resilience4j CircuitBreaker + Retry + fallback failover (non-429 `4xx` fail fast without retrying or tripping the circuit breaker; `OPEN` breaker short-circuits immediately to fallback).
 5. **Security, Observability & Developer Experience (`craft-app`)**

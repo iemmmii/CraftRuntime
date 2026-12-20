@@ -5,6 +5,8 @@ import com.patchcraft.runtime.common.contract.PolicyConfig;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
+import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -20,10 +22,16 @@ import java.util.List;
 public class TaskController {
     private final TaskOrchestrationService orchestrationService;
     private final TaskBudgetTracker budgetTracker;
+    private final WebhookOutboxService outboxService;
 
-    public TaskController(TaskOrchestrationService orchestrationService, TaskBudgetTracker budgetTracker) {
+    public TaskController(
+            TaskOrchestrationService orchestrationService,
+            TaskBudgetTracker budgetTracker,
+            WebhookOutboxService outboxService
+    ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
+        this.outboxService = outboxService;
     }
 
     public record SubmitTaskRequest(
@@ -32,7 +40,8 @@ public class TaskController {
             @NotBlank String problemStatement,
             Long tokenBudget,
             String primaryModel,
-            PolicyConfig policy
+            PolicyConfig policy,
+            String callbackUrl
     ) {}
 
     public record ForkTaskRequest(
@@ -51,7 +60,8 @@ public class TaskController {
                 req.tokenBudget(),
                 "http://localhost:8080/v1",
                 req.primaryModel(),
-                req.policy()
+                req.policy(),
+                req.callbackUrl()
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         return task;
@@ -114,5 +124,11 @@ public class TaskController {
     public AgentTaskEntity cancelTask(@PathVariable String taskId) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return orchestrationService.cancelTask(taskId);
+    }
+
+    @GetMapping("/{taskId}/outbox")
+    public List<WebhookOutboxEntity> listTaskOutbox(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return outboxService.listForTask(taskId);
     }
 }
