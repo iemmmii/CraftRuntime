@@ -66,4 +66,18 @@ class LlmGatewayUnitTest {
         assertThatThrownBy(() -> tracker.assertWithinBudget("task-budget"))
                 .isInstanceOf(BudgetExceededException.class);
     }
+
+    @Test
+    void budgetTrackerHydratesPersistedUsageAfterRestartCacheEviction() {
+        TaskBudgetTracker tracker = new TaskBudgetTracker(
+                100_000,
+                taskId -> "task-restarted".equals(taskId)
+                        ? java.util.Optional.of(new TaskBudgetTracker.BudgetSnapshot(2000, 2100))
+                        : java.util.Optional.empty()
+        );
+        // Simulate empty in-memory cache after pod restart -> hydrates from DB and blocks with 402 immediately!
+        assertThatThrownBy(() -> tracker.assertWithinBudget("task-restarted"))
+                .isInstanceOf(BudgetExceededException.class);
+        assertThat(tracker.getUsedTokens("task-restarted")).isEqualTo(2100);
+    }
 }

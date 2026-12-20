@@ -8,6 +8,7 @@ import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamCommandDispatcher
 import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamEventConsumer;
 import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookDeliveryClient;
+import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.sandbox.DockerClientAdapter;
 import com.patchcraft.runtime.sandbox.ProcessDockerClientAdapter;
@@ -119,8 +120,12 @@ public class CraftRuntimeConfig {
     }
 
     @Bean
-    public TaskBudgetTracker taskBudgetTracker(LlmGatewayProperties props) {
-        return new TaskBudgetTracker(props.getDefaultTaskTokenBudget());
+    public TaskBudgetTracker taskBudgetTracker(LlmGatewayProperties props, AgentTaskRepository taskRepo) {
+        return new TaskBudgetTracker(
+                props.getDefaultTaskTokenBudget(),
+                taskId -> taskRepo.findById(taskId)
+                        .map(t -> new TaskBudgetTracker.BudgetSnapshot(t.getTokenBudget(), t.getTokenUsed()))
+        );
     }
 
     @Bean

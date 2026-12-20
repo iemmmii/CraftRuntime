@@ -74,6 +74,7 @@ class CraftRuntimeIntegrationTest {
     @Autowired InMemoryCommandDispatcher dispatcher;
     @Autowired LlmGatewayProperties llmProps;
     @Autowired WebhookOutboxService outboxService;
+    @Autowired com.patchcraft.runtime.gateway.TaskBudgetTracker budgetTracker;
 
     @BeforeEach
     void reset() {
@@ -295,6 +296,19 @@ class CraftRuntimeIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"model": "ignored", "messages": [{"role": "user", "content": "one more"}]}
+                                """))
+                .andExpect(status().isPaymentRequired())
+                .andExpect(jsonPath("$.error").value("BUDGET_EXCEEDED"));
+
+        // 4. Simulate control-plane restart by evicting in-memory cache -> must hydrate from DB and STILL enforce HTTP 402!
+        budgetTracker.evictTask(taskId);
+        mockMvc.perform(post("/v1/chat/completions")
+                        .header("X-Task-Id", taskId)
+                        .header("X-Tenant-Id", "tenant-llm")
+                        .header("X-Agent-Role", "executor")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"model": "ignored", "messages": [{"role": "user", "content": "after restart"}]}
                                 """))
                 .andExpect(status().isPaymentRequired())
                 .andExpect(jsonPath("$.error").value("BUDGET_EXCEEDED"));
