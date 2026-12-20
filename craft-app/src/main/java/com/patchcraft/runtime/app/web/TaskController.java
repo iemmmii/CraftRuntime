@@ -7,6 +7,7 @@ import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
+import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -130,5 +131,11 @@ public class TaskController {
     public List<WebhookOutboxEntity> listTaskOutbox(@PathVariable String taskId) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return outboxService.listForTask(taskId);
+    }
+
+    @GetMapping("/{taskId}/checkpoints")
+    public List<CheckpointSummary> listTaskCheckpoints(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return orchestrationService.listCheckpointSummaries(taskId);
     }
 }

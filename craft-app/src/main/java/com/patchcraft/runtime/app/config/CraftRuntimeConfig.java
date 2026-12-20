@@ -10,6 +10,7 @@ import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClien
 import com.patchcraft.runtime.orchestrator.outbox.WebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TaskTerminalEvent;
 import com.patchcraft.runtime.sandbox.DockerClientAdapter;
 import com.patchcraft.runtime.sandbox.ProcessDockerClientAdapter;
 import com.patchcraft.runtime.sandbox.SandboxPoolProperties;
@@ -22,6 +23,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.util.Set;
@@ -126,6 +128,24 @@ public class CraftRuntimeConfig {
                 taskId -> taskRepo.findById(taskId)
                         .map(t -> new TaskBudgetTracker.BudgetSnapshot(t.getTokenBudget(), t.getTokenUsed()))
         );
+    }
+
+    @Bean
+    public TerminalTaskBudgetEvictor terminalTaskBudgetEvictor(TaskBudgetTracker tracker) {
+        return new TerminalTaskBudgetEvictor(tracker);
+    }
+
+    public static final class TerminalTaskBudgetEvictor {
+        private final TaskBudgetTracker tracker;
+
+        public TerminalTaskBudgetEvictor(TaskBudgetTracker tracker) {
+            this.tracker = tracker;
+        }
+
+        @EventListener
+        public void onTaskTerminal(TaskTerminalEvent event) {
+            tracker.evictTask(event.taskId());
+        }
     }
 
     @Bean

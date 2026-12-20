@@ -21,16 +21,10 @@ public class ApprovalController {
 
     @GetMapping("/pending")
     public List<ApprovalRequestEntity> listPending() {
-        List<ApprovalRequestEntity> all = orchestrationService.listPendingApprovals();
         return TenantContext.current()
                 .filter(p -> !p.isAdmin())
-                .map(p -> all.stream()
-                        .filter(req -> {
-                            AgentTaskEntity task = orchestrationService.getTask(req.getTaskId());
-                            return p.tenantId().equals(task.getTenantId());
-                        })
-                        .toList())
-                .orElse(all);
+                .map(p -> orchestrationService.listPendingApprovalsForTenant(p.tenantId()))
+                .orElseGet(orchestrationService::listPendingApprovals);
     }
 
     @PostMapping("/{approvalId}/decision")

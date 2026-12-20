@@ -24,6 +24,7 @@ import com.patchcraft.runtime.orchestrator.sse.SseEventBroadcaster;
 import com.patchcraft.runtime.orchestrator.state.TaskStateMachine;
 import com.patchcraft.runtime.sandbox.SandboxLease;
 import com.patchcraft.runtime.sandbox.WarmSandboxPool;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -55,6 +56,7 @@ public class TaskOrchestrationService {
     private final SseEventBroadcaster sseBroadcaster;
     private final WebhookOutboxService webhookOutboxService;
     private final ObjectMapper objectMapper;
+    private final ApplicationEventPublisher eventPublisher;
     private final TransactionTemplate requiresNewTx;
     private final TransactionTemplate readOnlyTx;
     private final String defaultProxyBaseUrl;
@@ -73,6 +75,7 @@ public class TaskOrchestrationService {
             SseEventBroadcaster sseBroadcaster,
             WebhookOutboxService webhookOutboxService,
             ObjectMapper objectMapper,
+            ApplicationEventPublisher eventPublisher,
             PlatformTransactionManager txManager,
             @Value("${craft.llm-gateway.public-base-url:http://localhost:8080/v1}") String defaultProxyBaseUrl,
             @Value("${craft.llm-gateway.primary-model:deepseek/deepseek-chat}") String defaultPrimaryModel,
@@ -88,6 +91,7 @@ public class TaskOrchestrationService {
         this.sseBroadcaster = sseBroadcaster;
         this.webhookOutboxService = webhookOutboxService;
         this.objectMapper = objectMapper;
+        this.eventPublisher = eventPublisher;
         this.requiresNewTx = new TransactionTemplate(txManager);
         this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.readOnlyTx = new TransactionTemplate(txManager);
@@ -176,6 +180,9 @@ public class TaskOrchestrationService {
                 IngestOutcome outcome = requiresNewTx.execute(status -> persistEventInTx(event));
                 if (outcome != null && outcome.newlyPersisted()) {
                     sseBroadcaster.broadcast(outcome.entity());
+                    if (outcome.terminalStatus() != null) {
+                        eventPublisher.publishEvent(new TaskTerminalEvent(event.taskId(), outcome.terminalStatus()));
+                    }
                 }
                 return outcome != null ? outcome.entity() : null;
             } catch (DataIntegrityViolationException dupEx) {
@@ -200,12 +207,12 @@ public class TaskOrchestrationService {
         throw new CraftRuntimeException("Failed to ingest event after retries: " + event.taskId() + "#" + event.seqId());
     }
 
-    private record IngestOutcome(AgentEventEntity entity, boolean newlyPersisted) {}
+    private record IngestOutcome(AgentEventEntity entity, boolean newlyPersisted, TaskStatus terminalStatus) {}
 
     private IngestOutcome persistEventInTx(AgentEvent event) {
         Optional<AgentEventEntity> existing = eventRepo.findByTaskIdAndSeqId(event.taskId(), event.seqId());
         if (existing.isPresent()) {
-            return new IngestOutcome(existing.get(), false);
+            return new IngestOutcome(existing.get(), false, null);
         }
 
         AgentTaskEntity task = requireTask(event.taskId());
@@ -282,7 +289,8 @@ public class TaskOrchestrationService {
         } else {
             taskRepo.advanceLastSeqId(task.getTaskId(), event.seqId(), clock.instant());
         }
-        return new IngestOutcome(saved, true);
+        TaskStatus terminalStatus = task.getStatus().isTerminal() ? task.getStatus() : null;
+        return new IngestOutcome(saved, true, terminalStatus);
     }
 
     @Transactional
@@ -323,6 +331,22 @@ public class TaskOrchestrationService {
     public List<String> listCheckpointIds(String taskId) {
         return checkpointRepo.findByTaskIdOrderByCreatedAtAsc(taskId)
                 .stream().map(AgentCheckpointEntity::getCheckpointId).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public List<CheckpointSummary> listCheckpointSummaries(String taskId) {
+        requireTask(taskId);
+        return checkpointRepo.findByTaskIdOrderByCreatedAtAsc(taskId)
+                .stream()
+                .map(c -> new CheckpointSummary(
+                        c.getCheckpointId(),
+                        c.getParentCheckpointId(),
+                        c.getStepCount(),
+                        c.getSeqId(),
+                        c.getStatus(),
+                        c.getCreatedAt()
+                ))
+                .toList();
     }
 
     /**
@@ -434,6 +458,7 @@ public class TaskOrchestrationService {
             releaseTaskSandbox(task, false);
             taskRepo.save(task);
             commandDispatcher.dispatch(TaskCommand.cancel(taskId, task.getTenantId()));
+            eventPublisher.publishEvent(new TaskTerminalEvent(taskId, TaskStatus.CANCELLED));
         }
         return task;
     }
@@ -465,6 +490,7 @@ public class TaskOrchestrationService {
                         releaseTaskSandbox(task, false);
                         taskRepo.save(task);
                         commandDispatcher.dispatch(TaskCommand.cancel(task.getTaskId(), task.getTenantId()));
+                        eventPublisher.publishEvent(new TaskTerminalEvent(task.getTaskId(), TaskStatus.CANCELLED));
                     }
                 });
                 expiredCount++;
@@ -504,6 +530,26 @@ public class TaskOrchestrationService {
     @Transactional(readOnly = true)
     public List<ApprovalRequestEntity> listPendingApprovals() {
         return approvalRepo.findByStatusOrderByCreatedAtAsc("PENDING");
+    }
+
+    /**
+     * Batch-loads owning tasks in a single IN query to avoid N+1 database round-trips
+     * when filtering pending approvals for a specific tenant.
+     */
+    @Transactional(readOnly = true)
+    public List<ApprovalRequestEntity> listPendingApprovalsForTenant(String tenantId) {
+        List<ApprovalRequestEntity> pending = approvalRepo.findByStatusOrderByCreatedAtAsc("PENDING");
+        if (pending.isEmpty()) {
+            return List.of();
+        }
+        List<String> taskIds = pending.stream().map(ApprovalRequestEntity::getTaskId).distinct().toList();
+        Map<String, String> taskTenantMap = new LinkedHashMap<>();
+        for (AgentTaskEntity t : taskRepo.findAllById(taskIds)) {
+            taskTenantMap.put(t.getTaskId(), t.getTenantId());
+        }
+        return pending.stream()
+                .filter(req -> tenantId.equals(taskTenantMap.get(req.getTaskId())))
+                .toList();
     }
 
     @Transactional(readOnly = true)

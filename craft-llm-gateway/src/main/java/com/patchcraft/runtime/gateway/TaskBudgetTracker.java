@@ -50,6 +50,10 @@ public class TaskBudgetTracker {
         cachedTokens.remove(taskId);
     }
 
+    public boolean isTracked(String taskId) {
+        return taskId != null && (budgets.containsKey(taskId) || usedTokens.containsKey(taskId));
+    }
+
     public void assertWithinBudget(String taskId) {
         if (taskId == null || taskId.isBlank()) {
             return;

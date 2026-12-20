@@ -90,6 +90,10 @@ class SecurityAndWebhookIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
                 .andExpect(status().isForbidden());
 
+        mockMvc.perform(get("/api/tasks/{taskId}/checkpoints", taskId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                .andExpect(status().isForbidden());
+
         // Regression test for Audit Bug #2: GET /api/tasks for Tenant B must NOT leak Tenant A's task!
         MvcResult listB = mockMvc.perform(get("/api/tasks")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))

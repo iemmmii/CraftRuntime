@@ -1,0 +1,78 @@
+package com.patchcraft.runtime.app;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.common.contract.CommandType;
+import com.patchcraft.runtime.common.contract.EventType;
+import org.junit.jupiter.api.Test;
+import org.springframework.core.io.ClassPathResource;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Automated guard ensuring:
+ * 1. Java craft-common contract enums stay 1:1 synchronized with shared contracts/*.schema.json
+ * 2. All Flyway SQL migrations avoid H2-only types (e.g., CLOB) so production MySQL 8 migrates cleanly.
+ */
+class ContractAndSchemaParityTest {
+
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    private Path resolveContractsDir() {
+        Path direct = Path.of("contracts");
+        if (Files.isDirectory(direct)) {
+            return direct;
+        }
+        Path parent = Path.of("..", "contracts");
+        if (Files.isDirectory(parent)) {
+            return parent;
+        }
+        throw new IllegalStateException("Could not locate contracts/ directory from " + Path.of("").toAbsolutePath());
+    }
+
+    private Set<String> readEnumValues(JsonNode node) {
+        Set<String> out = new HashSet<>();
+        for (JsonNode elem : node) {
+            out.add(elem.asText());
+        }
+        return out;
+    }
+
+    @Test
+    void javaContractEnumsMatchSharedJsonSchemasOneToOne() throws Exception {
+        Path contracts = resolveContractsDir();
+
+        JsonNode eventSchema = mapper.readTree(Files.readString(contracts.resolve("agent_event.schema.json")));
+        Set<String> schemaEventTypes = readEnumValues(eventSchema.path("properties").path("event_type").path("enum"));
+        Set<String> javaEventTypes = Arrays.stream(EventType.values()).map(Enum::name).collect(java.util.stream.Collectors.toSet());
+        assertThat(javaEventTypes).containsExactlyInAnyOrderElementsOf(schemaEventTypes);
+
+        JsonNode cmdSchema = mapper.readTree(Files.readString(contracts.resolve("task_command.schema.json")));
+        Set<String> schemaCmdTypes = readEnumValues(cmdSchema.path("properties").path("command_type").path("enum"));
+        Set<String> javaCmdTypes = Arrays.stream(CommandType.values()).map(Enum::name).collect(java.util.stream.Collectors.toSet());
+        assertThat(javaCmdTypes).containsExactlyInAnyOrderElementsOf(schemaCmdTypes);
+    }
+
+    @Test
+    void flywayMigrationsUseMySql8CompatibleDdlTypes() throws Exception {
+        Pattern forbiddenNonMySqlType = Pattern.compile("\\b(CLOB|NCLOB|NVARCHAR2|SERIAL)\\b", Pattern.CASE_INSENSITIVE);
+        for (String migration : new String[]{
+                "db/migration/V1__init_craft_runtime.sql",
+                "db/migration/V2__webhook_outbox.sql"
+        }) {
+            String sql = new ClassPathResource(migration).getContentAsString(StandardCharsets.UTF_8);
+            assertThat(forbiddenNonMySqlType.matcher(sql).find())
+                    .as("Migration %s must not contain non-MySQL-8 column types", migration)
+                    .isFalse();
+            assertThat(sql).isNotBlank();
+        }
+    }
+}

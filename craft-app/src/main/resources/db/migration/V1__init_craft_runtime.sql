@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS agent_checkpoint (
     step_count           INT         NOT NULL DEFAULT 0,
     seq_id               BIGINT      NOT NULL DEFAULT 0,
     status               VARCHAR(32) NOT NULL,
-    state_json           CLOB        NOT NULL,
+    state_json           LONGTEXT    NOT NULL,
     created_at           TIMESTAMP   NOT NULL
 );
 
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS mcp_registry_item (
     version         VARCHAR(32) NOT NULL,
     tool_count      INT         NOT NULL,
     sha256_checksum VARCHAR(64) NOT NULL,
-    manifest_json   CLOB        NOT NULL,
+    manifest_json   LONGTEXT    NOT NULL,
     enabled         BOOLEAN     NOT NULL DEFAULT TRUE,
     created_at      TIMESTAMP   NOT NULL,
     CONSTRAINT uk_mcp_server_version UNIQUE (server_name, version)

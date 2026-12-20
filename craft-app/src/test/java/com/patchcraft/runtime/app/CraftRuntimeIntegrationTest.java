@@ -185,6 +185,16 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(jsonPath("$.status").value("COMPLETED"))
                 .andExpect(jsonPath("$.tokenUsed").value(1500));
 
+        // 5a. Terminal task automatically evicted from TaskBudgetTracker RAM (prevents heap leak!)
+        assertThat(budgetTracker.isTracked(taskId)).isFalse();
+
+        // 5a-2. Public tenant-scoped Checkpoint Lineage DAG API returns structured summary without bulky stateJson
+        mockMvc.perform(get("/api/tasks/{taskId}/checkpoints", taskId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].checkpointId").value("ckpt_0002_hitl"))
+                .andExpect(jsonPath("$[0].stepCount").value(2));
+
         // 5b. Transactional Outbox enqueued atomically with TASK_FINISHED and delivers cleanly
         outboxService.dispatchDueBatch();
         assertThat(DELIVERED_WEBHOOK_KEYS).contains(taskId + ":TASK_FINISHED");

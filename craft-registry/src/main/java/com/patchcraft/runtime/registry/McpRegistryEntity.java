@@ -25,8 +25,7 @@ public class McpRegistryEntity {
     @Column(name = "sha256_checksum", nullable = false, length = 64)
     private String sha256Checksum;
 
-    @Lob
-    @Column(name = "manifest_json", nullable = false)
+    @Column(name = "manifest_json", nullable = false, columnDefinition = "LONGTEXT")
     private String manifestJson;
 
     @Column(name = "enabled", nullable = false)
