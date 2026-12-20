@@ -466,6 +466,23 @@ class CraftRuntimeIntegrationTest {
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.cancel_requested").value(true))
                     .andExpect(jsonPath("$.terminal").value(true));
+            // Late in-flight TASK_FAILED / APPROVAL_REQUIRED arriving after CANCELLED must be absorbed cleanly without 409 or spurious outbox
+            mockMvc.perform(post("/internal/events")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "schema_version": "1.0",
+                                      "task_id": "%s",
+                                      "seq_id": 1,
+                                      "step_count": 1,
+                                      "event_type": "TASK_FAILED",
+                                      "timestamp": "2026-12-20T12:00:00Z",
+                                      "payload": {"exit_status": "Cancelled"}
+                                    }
+                                    """.formatted(firstTaskId)))
+                    .andExpect(status().isAccepted());
+            assertThat(orchestrationService.getTask(firstTaskId).getStatus()).isEqualTo(TaskStatus.CANCELLED);
+            assertThat(outboxService.listForTask(firstTaskId)).isEmpty();
             mockMvc.perform(post("/api/tasks/{taskId}/cancel", otherTaskId)).andExpect(status().isOk());
 
             MvcResult retryRes = mockMvc.perform(post("/api/tasks")

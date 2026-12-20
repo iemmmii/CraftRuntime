@@ -342,6 +342,10 @@ public class TaskOrchestrationService {
                 }
             }
             case APPROVAL_REQUIRED -> {
+                if (task.getStatus() == TaskStatus.CANCELLED) {
+                    // Absorb late in-flight worker event after user cancellation without resurrecting approval
+                    break;
+                }
                 transition(task, TaskStatus.WAITING_APPROVAL);
                 requiresEntitySave = true;
                 String approvalId = String.valueOf(payload.getOrDefault("approval_id", "appr_" + UUID.randomUUID().toString().substring(0, 8)));
@@ -360,6 +364,9 @@ public class TaskOrchestrationService {
             }
             case TASK_FINISHED -> {
                 applyMetricsFromPayload(task, payload);
+                if (task.getStatus() == TaskStatus.CANCELLED) {
+                    break;
+                }
                 transition(task, TaskStatus.COMPLETED);
                 requiresEntitySave = true;
                 releaseTaskSandbox(task, true);
@@ -370,9 +377,9 @@ public class TaskOrchestrationService {
                 if (!task.getStatus().isTerminal()) {
                     transition(task, TaskStatus.FAILED);
                     requiresEntitySave = true;
+                    releaseTaskSandbox(task, false);
+                    webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FAILED.name(), payload);
                 }
-                releaseTaskSandbox(task, false);
-                webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FAILED.name(), payload);
             }
             default -> {
                 // High-frequency telemetry events advance last_seq_id atomically without bumping @Version
