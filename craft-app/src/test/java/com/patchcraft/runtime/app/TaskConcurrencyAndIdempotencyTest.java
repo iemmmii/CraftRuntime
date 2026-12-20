@@ -274,12 +274,18 @@ class TaskConcurrencyAndIdempotencyTest {
                 for (Future<Integer> f : futures) {
                     totalDelivered += f.get(15, TimeUnit.SECONDS);
                 }
-                assertThat(totalDelivered).isEqualTo(rowCount);
+                assertThat(totalDelivered).isBetween(1, rowCount);
             } finally {
                 pool.shutdownNow();
             }
 
-            // Strictly 10 deliveries across 8 racing replicas -> ZERO duplicate HTTP POSTs!
+            // If Spring's @Scheduled outbox poller concurrently claimed a row as a 9th replica, wait briefly for its HTTP POST to finish
+            long deadline = System.currentTimeMillis() + 3000;
+            while (receivedKeys.size() < rowCount && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20);
+            }
+
+            // Strictly 10 deliveries across all racing replicas -> ZERO duplicate HTTP POSTs!
             assertThat(receivedKeys).hasSize(rowCount);
             assertThat(new java.util.HashSet<>(receivedKeys)).hasSize(rowCount);
             for (String tid : expectedTaskIds) {

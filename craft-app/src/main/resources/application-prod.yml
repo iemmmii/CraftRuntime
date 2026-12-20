@@ -33,6 +33,9 @@ craft:
     max-total: 12
 
 management:
+  endpoint:
+    health:
+      show-details: when_authorized
   tracing:
     sampling:
       probability: 1.0
