@@ -20,4 +20,10 @@ public class DrainStateManager {
     public boolean setDraining(boolean target) {
         return draining.getAndSet(target);
     }
+
+    public static class NodeDrainingException extends RuntimeException {
+        public NodeDrainingException(String message) {
+            super(message);
+        }
+    }
 }

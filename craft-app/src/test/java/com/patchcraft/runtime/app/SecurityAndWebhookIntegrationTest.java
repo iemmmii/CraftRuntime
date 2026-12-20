@@ -259,6 +259,16 @@ class SecurityAndWebhookIntegrationTest {
                         .content(reqBody))
                 .andExpect(status().isUnauthorized());
 
+        // Unsupported role -> 400 Bad Request
+        mockMvc.perform(post("/api/auth/token")
+                        .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "craft-internal-dev-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"tenantId": "tenant-minted", "subject": "svc-ci", "roles": ["SUPER_ROOT"]}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
         // 2. Valid X-Craft-Internal-Token -> 200 with TTL capped to 86400s and normalized uppercase role
         MvcResult issued = mockMvc.perform(post("/api/auth/token")
                         .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "craft-internal-dev-token")
@@ -329,7 +339,9 @@ class SecurityAndWebhookIntegrationTest {
                             .content("""
                                     {"tenantId": "tenant-drain", "problemStatement": "Should reject while draining"}
                                     """))
-                    .andExpect(status().isServiceUnavailable());
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Retry-After", "30"))
+                    .andExpect(jsonPath("$.error").value("NODE_DRAINING"));
 
             String ghPayload = "{\"action\":\"labeled\"}";
             String ghSig = "sha256=" + GitHubWebhookController.computeHmacSha256Hex(ghPayload, "craft-dev-webhook-secret");

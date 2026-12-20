@@ -26,6 +26,7 @@ import java.util.stream.Collectors;
 @RequestMapping("/api/auth")
 public class AuthController {
     private static final long MAX_TTL_SECONDS = 86_400L;
+    private static final Set<String> ALLOWED_ROLES = Set.of("USER", "ADMIN", "AUDITOR", "VIEWER");
 
     private final JwtTokenService jwtTokenService;
     private final AuditLogService auditLogService;
@@ -53,10 +54,13 @@ public class AuthController {
             @RequestHeader(value = TenantAuthFilter.INTERNAL_TOKEN_HEADER, required = false) String suppliedInternalToken,
             @Valid @RequestBody IssueTokenRequest req
     ) {
-        boolean authorized = suppliedInternalToken != null && MessageDigest.isEqual(
-                internalToken.getBytes(StandardCharsets.UTF_8),
-                suppliedInternalToken.getBytes(StandardCharsets.UTF_8)
-        );
+        boolean authorized = internalToken != null
+                && !internalToken.isBlank()
+                && suppliedInternalToken != null
+                && MessageDigest.isEqual(
+                        internalToken.getBytes(StandardCharsets.UTF_8),
+                        suppliedInternalToken.getBytes(StandardCharsets.UTF_8)
+                );
         if (!authorized) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Valid X-Craft-Internal-Token required to issue JWT");
         }
@@ -72,6 +76,11 @@ public class AuthController {
                         .collect(Collectors.toUnmodifiableSet());
         if (effectiveRoles.isEmpty()) {
             effectiveRoles = Set.of("USER");
+        }
+        for (String role : effectiveRoles) {
+            if (!ALLOWED_ROLES.contains(role)) {
+                throw new IllegalArgumentException("Unsupported role '" + role + "'; allowed: " + ALLOWED_ROLES);
+            }
         }
 
         String jwt = jwtTokenService.issueToken(

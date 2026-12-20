@@ -62,7 +62,8 @@ public class GitHubWebhookController {
 
         if (drainStateManager.isDraining()) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(Map.of("error", "NODE_DRAINING", "message", "CraftRuntime node is draining; retry against healthy replica"));
+                    .header("Retry-After", "30")
+                    .body(Map.of("error", "NODE_DRAINING", "message", "CraftRuntime node is draining; retry against healthy replica", "retry_after_seconds", 30));
         }
 
         if (!"issues".equalsIgnoreCase(eventType)) {

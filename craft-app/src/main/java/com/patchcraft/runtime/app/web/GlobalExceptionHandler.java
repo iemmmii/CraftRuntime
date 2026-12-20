@@ -1,5 +1,6 @@
 package com.patchcraft.runtime.app.web;
 
+import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.exception.*;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
@@ -50,6 +51,17 @@ public class GlobalExceptionHandler {
                 "error", "SANDBOX_POOL_EXHAUSTED",
                 "message", ex.getMessage()
         ));
+    }
+
+    @ExceptionHandler(DrainStateManager.NodeDrainingException.class)
+    public ResponseEntity<Map<String, Object>> handleNodeDraining(DrainStateManager.NodeDrainingException ex) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header("Retry-After", "30")
+                .body(Map.of(
+                        "error", "NODE_DRAINING",
+                        "message", ex.getMessage(),
+                        "retry_after_seconds", 30
+                ));
     }
 
     @ExceptionHandler(CallNotPermittedException.class)
