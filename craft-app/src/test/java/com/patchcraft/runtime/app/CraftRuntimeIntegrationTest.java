@@ -451,8 +451,21 @@ class CraftRuntimeIntegrationTest {
                     .andReturn();
             String otherTaskId = objectMapper.readTree(otherRes.getResponse().getContentAsString()).get("taskId").asText();
 
+            // Verify worker status probe & heartbeat before cancellation -> cancel_requested becomes true after cancel!
+            mockMvc.perform(get("/internal/tasks/{taskId}/status", firstTaskId))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.cancel_requested").value(false))
+                    .andExpect(jsonPath("$.status").value("RUNNING"));
+            mockMvc.perform(post("/internal/tasks/{taskId}/heartbeat", firstTaskId))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.cancel_requested").value(false));
+
             // Cancel first task -> quota freed -> tenant-quota-a can submit again!
             mockMvc.perform(post("/api/tasks/{taskId}/cancel", firstTaskId)).andExpect(status().isOk());
+            mockMvc.perform(get("/internal/tasks/{taskId}/status", firstTaskId))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.cancel_requested").value(true))
+                    .andExpect(jsonPath("$.terminal").value(true));
             mockMvc.perform(post("/api/tasks/{taskId}/cancel", otherTaskId)).andExpect(status().isOk());
 
             MvcResult retryRes = mockMvc.perform(post("/api/tasks")

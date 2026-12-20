@@ -741,6 +741,13 @@ public class TaskOrchestrationService {
     }
 
     @Transactional
+    public void recordHeartbeat(String taskId) {
+        if (taskId != null && !taskId.isBlank()) {
+            taskRepo.touchHeartbeat(taskId, clock.instant());
+        }
+    }
+
+    @Transactional
     public void recordTokenUsage(String taskId, long additionalTokens, double additionalCostUsd) {
         if (taskId == null || taskId.isBlank()) {
             return;

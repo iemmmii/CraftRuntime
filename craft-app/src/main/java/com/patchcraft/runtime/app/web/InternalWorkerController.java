@@ -1,8 +1,10 @@
 package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.common.contract.AgentEvent;
+import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
+import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -55,5 +57,35 @@ public class InternalWorkerController {
         return orchestrationService.loadCheckpoint(taskId, checkpointId)
                 .map(c -> ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(c.getStateJson()))
                 .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+
+    /**
+     * Lightweight cooperative-cancellation probe polled by PatchCraft workers between LLM steps.
+     */
+    @GetMapping(value = "/tasks/{taskId}/status", produces = MediaType.APPLICATION_JSON_VALUE)
+    public Map<String, Object> getWorkerTaskStatus(@PathVariable String taskId) {
+        AgentTaskEntity task = orchestrationService.getTask(taskId);
+        return Map.of(
+                "task_id", task.getTaskId(),
+                "status", task.getStatus().name(),
+                "cancel_requested", task.getStatus() == TaskStatus.CANCELLED,
+                "terminal", task.getStatus().isTerminal(),
+                "last_seq_id", task.getLastSeqId()
+        );
+    }
+
+    /**
+     * Worker liveness heartbeat refreshing task `updated_at` so long legitimate test builds
+     * are not misclassified as silent OOM crashes by the Stuck-Task Watchdog.
+     */
+    @PostMapping(value = "/tasks/{taskId}/heartbeat", produces = MediaType.APPLICATION_JSON_VALUE)
+    public Map<String, Object> recordWorkerHeartbeat(@PathVariable String taskId) {
+        orchestrationService.recordHeartbeat(taskId);
+        AgentTaskEntity task = orchestrationService.getTask(taskId);
+        return Map.of(
+                "task_id", task.getTaskId(),
+                "status", task.getStatus().name(),
+                "cancel_requested", task.getStatus() == TaskStatus.CANCELLED
+        );
     }
 }

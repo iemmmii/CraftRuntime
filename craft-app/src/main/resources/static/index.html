@@ -47,6 +47,7 @@
       <a class="nav-link" href="/swagger-ui/index.html" target="_blank">Swagger UI</a>
       <a class="nav-link" href="/actuator/prometheus" target="_blank">Prometheus</a>
       <a class="nav-link" href="/actuator/health" target="_blank">Health</a>
+      <button class="secondary" onclick="triggerSweep()">Watchdog Sweep</button>
       <button class="secondary" onclick="refreshAll()">Refresh</button>
     </div>
   </div>
@@ -97,6 +98,11 @@
         <h3>Webhook Outbox Deliveries</h3>
         <div id="outboxList" style="font-size:12px; color:var(--muted);">No webhook deliveries queued.</div>
       </div>
+
+      <div class="card" style="margin-top:14px;">
+        <h3>Governance Audit Trail (V4)</h3>
+        <div id="auditList" style="font-size:12px; color:var(--muted);">No audit records yet.</div>
+      </div>
     </div>
 
     <div class="card">
@@ -133,15 +139,17 @@
         ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}`
         : '/api/tasks';
 
-      const [pool, tasksResp, approvals, mcps, outbox, analytics] = await Promise.all([
+      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage] = await Promise.all([
         fetch('/api/system/sandbox-pool').then(r => r.json()),
         fetch(taskUrl).then(r => r.json()),
         fetch('/api/approvals/pending').then(r => r.json()),
         fetch('/api/registry/mcp').then(r => r.json()),
         fetch('/api/system/outbox').then(r => r.ok ? r.json() : []),
-        fetch('/api/system/analytics').then(r => r.ok ? r.json() : null)
+        fetch('/api/system/analytics').then(r => r.ok ? r.json() : null),
+        fetch('/api/system/audit?size=8').then(r => r.ok ? r.json() : { content: [] })
       ]);
       const tasks = Array.isArray(tasksResp) ? tasksResp : (tasksResp.content || []);
+      const audits = auditPage.content || [];
 
       const extraKpi = analytics
         ? ` | Tasks: <strong>${analytics.totalTasks}</strong> | Events: <strong>${analytics.totalEvents}</strong> | Tokens: <strong>${analytics.totalTokensUsed.toLocaleString()}</strong>`
@@ -152,8 +160,11 @@
 
       document.getElementById('taskList').innerHTML = tasks.map(t => {
         const pct = Math.min(100, Math.round((t.tokenUsed / Math.max(1, t.tokenBudget)) * 100));
+        const active = !['COMPLETED', 'FAILED', 'CANCELLED'].includes(t.status);
         return `<div style="padding:8px 0; border-bottom:1px solid var(--border); cursor:pointer;" onclick="selectTask('${esc(t.taskId)}')">` +
-          `<div><strong>${esc(t.taskId)}</strong> <span class="pill ${esc(t.status)}">${esc(t.status)}</span></div>` +
+          `<div><strong>${esc(t.taskId)}</strong> <span class="pill ${esc(t.status)}">${esc(t.status)}</span>` +
+          (active ? ` <button class="reject" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); cancelTask('${esc(t.taskId)}')">Cancel</button>` : '') +
+          `</div>` +
           `<div style="font-size:12px; color:var(--muted);">Tokens: ${t.tokenUsed.toLocaleString()} / ${t.tokenBudget.toLocaleString()} (${pct}%) | Sandbox: ${esc(t.containerId || '-')}</div>` +
           `<div class="progress-wrap"><div class="progress-fill" style="width:${pct}%"></div></div></div>`;
       }).join('') || 'No tasks yet.';
@@ -180,6 +191,22 @@
         (o.status === 'DEAD_LETTER' ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="replayOutbox(${Number(o.id)})">Replay</button>` : '') +
         `<div style="font-size:11px; color:var(--muted);">${esc(o.eventType)} -> ${esc(o.targetUrl)} (retries: ${Number(o.retryCount)}/${Number(o.maxRetries)})</div></div>`
       ).join('') || 'No webhook deliveries queued.';
+
+      document.getElementById('auditList').innerHTML = audits.map(a =>
+        `<div style="padding:5px 0; border-bottom:1px solid var(--border);">` +
+        `<strong>${esc(a.action)}</strong> <span style="color:var(--accent);">${esc(a.resourceId || '')}</span>` +
+        `<div style="font-size:11px; color:var(--muted);">${esc(a.tenantId)} | actor: ${esc(a.actor)} | req: ${esc(a.requestId || '-')}</div></div>`
+      ).join('') || 'No audit records yet.';
+    }
+
+    async function cancelTask(taskId) {
+      await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
+      await refreshAll();
+    }
+
+    async function triggerSweep() {
+      await fetch('/api/system/watchdog/sweep', { method: 'POST' });
+      await refreshAll();
     }
 
     async function replayOutbox(outboxId) {

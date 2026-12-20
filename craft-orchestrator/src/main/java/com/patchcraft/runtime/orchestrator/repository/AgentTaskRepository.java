@@ -80,4 +80,8 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
             @Param("seqId") long seqId,
             @Param("updatedAt") Instant updatedAt
     );
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE AgentTaskEntity t SET t.updatedAt = :updatedAt WHERE t.taskId = :taskId")
+    int touchHeartbeat(@Param("taskId") String taskId, @Param("updatedAt") Instant updatedAt);
 }
