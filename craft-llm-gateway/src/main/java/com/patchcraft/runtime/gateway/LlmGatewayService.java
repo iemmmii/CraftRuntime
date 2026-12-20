@@ -9,6 +9,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.web.client.HttpClientErrorException;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -58,12 +59,14 @@ public class LlmGatewayService {
                 .minimumNumberOfCalls(4)
                 .slidingWindowSize(8)
                 .waitDurationInOpenState(Duration.ofSeconds(30))
+                .ignoreExceptions(HttpClientErrorException.class)
                 .build();
         this.primaryCircuitBreaker = CircuitBreaker.of("craft-llm-primary", cbCfg);
 
         RetryConfig retryCfg = RetryConfig.custom()
                 .maxAttempts(2)
                 .waitDuration(Duration.ofMillis(100))
+                .retryOnException(LlmGatewayService::isRetryableUpstreamError)
                 .build();
         this.primaryRetry = Retry.of("craft-llm-retry", retryCfg);
 
@@ -131,6 +134,14 @@ public class LlmGatewayService {
 
     public CircuitBreaker.State getPrimaryCircuitState() {
         return primaryCircuitBreaker.getState();
+    }
+
+    private static boolean isRetryableUpstreamError(Throwable ex) {
+        if (ex instanceof HttpClientErrorException clientEx) {
+            // Only retry 429 rate limits; never retry 400/401/403/404 client errors
+            return clientEx.getStatusCode().value() == 429;
+        }
+        return true;
     }
 
     private String resolveApiKey(String authHeader) {

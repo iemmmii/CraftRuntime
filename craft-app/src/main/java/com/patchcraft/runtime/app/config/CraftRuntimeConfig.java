@@ -11,6 +11,7 @@ import com.patchcraft.runtime.sandbox.DockerClientAdapter;
 import com.patchcraft.runtime.sandbox.ProcessDockerClientAdapter;
 import com.patchcraft.runtime.sandbox.SandboxPoolProperties;
 import com.patchcraft.runtime.sandbox.WarmSandboxPool;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -38,8 +39,25 @@ public class CraftRuntimeConfig {
     }
 
     @Bean(initMethod = "preWarm", destroyMethod = "close")
-    public WarmSandboxPool warmSandboxPool(SandboxPoolProperties props, DockerClientAdapter adapter) {
-        return new WarmSandboxPool(props, adapter);
+    public WarmSandboxPool warmSandboxPool(
+            SandboxPoolProperties props,
+            DockerClientAdapter adapter,
+            MeterRegistry meterRegistry
+    ) {
+        WarmSandboxPool pool = new WarmSandboxPool(props, adapter);
+        Gauge.builder("craft.sandbox.warm_idle", pool, p -> p.metrics().warmIdleCount())
+                .description("Idle pre-warmed sandbox containers ready for instant borrow")
+                .register(meterRegistry);
+        Gauge.builder("craft.sandbox.active_leases", pool, p -> p.metrics().activeLeaseCount())
+                .description("Active leased sandbox containers currently running agent tasks")
+                .register(meterRegistry);
+        Gauge.builder("craft.sandbox.warm_hit_rate", pool, p -> p.metrics().warmHitRate())
+                .description("Ratio of sandbox borrows served from warm pool without cold start")
+                .register(meterRegistry);
+        Gauge.builder("craft.sandbox.reaped_total", pool, p -> p.metrics().totalReaped())
+                .description("Total expired leases and orphaned zombie containers reaped")
+                .register(meterRegistry);
+        return pool;
     }
 
     @Bean

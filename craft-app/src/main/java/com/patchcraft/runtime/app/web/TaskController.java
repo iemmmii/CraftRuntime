@@ -59,7 +59,11 @@ public class TaskController {
 
     @GetMapping
     public List<AgentTaskEntity> listTasks(@RequestParam(required = false) String tenantId) {
-        return orchestrationService.listTasks(tenantId);
+        String effectiveTenantId = TenantContext.current()
+                .filter(p -> !p.isAdmin())
+                .map(p -> p.tenantId())
+                .orElse(tenantId);
+        return orchestrationService.listTasks(effectiveTenantId);
     }
 
     @GetMapping("/{taskId}")
@@ -84,6 +88,7 @@ public class TaskController {
             @RequestHeader(value = "Last-Event-ID", required = false) String lastEventIdHeader,
             @RequestParam(value = "afterSeqId", defaultValue = "0") long afterSeqIdParam
     ) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         long afterSeqId = afterSeqIdParam;
         if (lastEventIdHeader != null && !lastEventIdHeader.isBlank()) {
             try {

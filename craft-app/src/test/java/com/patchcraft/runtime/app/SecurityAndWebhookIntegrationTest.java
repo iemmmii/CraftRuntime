@@ -76,14 +76,38 @@ class SecurityAndWebhookIntegrationTest {
                 .andReturn();
         String taskId = objectMapper.readTree(createRes.getResponse().getContentAsString()).get("taskId").asText();
 
-        // 4. Tenant B tries to read or cancel Tenant A's task -> 403 Forbidden!
+        // 4. Tenant B tries to read, SSE-stream, or cancel Tenant A's task -> 403 Forbidden!
         mockMvc.perform(get("/api/tasks/{taskId}", taskId)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
+        mockMvc.perform(get("/api/tasks/{taskId}/events", taskId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                .andExpect(status().isForbidden());
+
         mockMvc.perform(post("/api/tasks/{taskId}/cancel", taskId)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                .andExpect(status().isForbidden());
+
+        // Regression test for Audit Bug #2: GET /api/tasks for Tenant B must NOT leak Tenant A's task!
+        MvcResult listB = mockMvc.perform(get("/api/tasks")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(listB.getResponse().getContentAsString()).doesNotContain(taskId);
+
+        // Tenant B must also get 403 when trying to approve Tenant A's pending HITL approval!
+        orchestrationService.ingestEvent(new AgentEvent(
+                "1.0", taskId, 1, 1, EventType.APPROVAL_REQUIRED, Instant.now(), null,
+                Map.of("approval_id", "appr_idor_1", "checkpoint_id", "ckpt_i1", "command", "git push", "risk_reason", "push")
+        ));
+        mockMvc.perform(post("/api/approvals/{id}/decision", "appr_idor_1")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"approval_id": "appr_idor_1", "approved": true, "reviewer_id": "bob"}
+                                """))
                 .andExpect(status().isForbidden());
 
         // 5. Admin can inspect Tenant A's task -> 200

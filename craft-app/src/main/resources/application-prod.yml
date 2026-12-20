@@ -16,11 +16,22 @@ spring:
       ddl-auto: validate
 
 craft:
+  security:
+    enabled: true
   dispatch:
     mode: redis
     command-stream: agent:commands
+    event-stream: agent:events
   sandbox:
     enabled: true
     use-docker-cli: true
     warm-size: 3
     max-total: 12
+
+management:
+  tracing:
+    sampling:
+      probability: 1.0
+  otlp:
+    tracing:
+      endpoint: http://${JAEGER_HOST:localhost}:4318/v1/traces

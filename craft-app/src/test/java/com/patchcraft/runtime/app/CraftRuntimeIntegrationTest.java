@@ -9,6 +9,7 @@ import com.patchcraft.runtime.orchestrator.dispatch.InMemoryCommandDispatcher;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -30,6 +31,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
+@AutoConfigureObservability
 class CraftRuntimeIntegrationTest {
 
     static final AtomicBoolean FAIL_PRIMARY_UPSTREAM = new AtomicBoolean(false);
@@ -175,8 +177,8 @@ class CraftRuntimeIntegrationTest {
         mockMvc.perform(post("/internal/events").contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(illegalEv)))
                 .andExpect(status().isConflict());
 
-        // 7. Time-Travel fork from historical checkpoint -> creates child task
-        mockMvc.perform(post("/api/tasks/{taskId}/fork", taskId)
+        // 7. Time-Travel fork from historical checkpoint -> creates child task AND rewrites cloned checkpoint JSON cleanly!
+        MvcResult forkRes = mockMvc.perform(post("/api/tasks/{taskId}/fork", taskId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -187,7 +189,30 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.parentTaskId").value(taskId))
                 .andExpect(jsonPath("$.forkedFromCheckpointId").value("ckpt_0002_hitl"))
-                .andExpect(jsonPath("$.status").value("RUNNING"));
+                .andExpect(jsonPath("$.status").value("RUNNING"))
+                .andReturn();
+
+        JsonNode forkedTask = objectMapper.readTree(forkRes.getResponse().getContentAsString());
+        String forkedTaskId = forkedTask.get("taskId").asText();
+        String forkedCkptId = forkedTask.get("latestCheckpointId").asText();
+
+        // Regression test for Audit Bug #1: forked checkpoint JSON must have rewritten task_id, status=RUNNING, seq_id=0, null pending_approval, and override instruction!
+        MvcResult ckptRes = mockMvc.perform(get("/internal/tasks/{taskId}/checkpoints/{ckptId}", forkedTaskId, forkedCkptId))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode rewrittenCkpt = objectMapper.readTree(ckptRes.getResponse().getContentAsString());
+        assertThat(rewrittenCkpt.get("task_id").asText()).isEqualTo(forkedTaskId);
+        assertThat(rewrittenCkpt.get("checkpoint_id").asText()).isEqualTo(forkedCkptId);
+        assertThat(rewrittenCkpt.get("parent_checkpoint_id").asText()).isEqualTo("ckpt_0002_hitl");
+        assertThat(rewrittenCkpt.get("status").asText()).isEqualTo("RUNNING");
+        assertThat(rewrittenCkpt.get("seq_id").asLong()).isZero();
+        assertThat(rewrittenCkpt.get("pending_approval").isNull()).isTrue();
+        assertThat(rewrittenCkpt.get("messages").toString()).contains("Try alternative lock-free fix");
+
+        // 8. Verify Prometheus actuator endpoint exposes WarmSandboxPool Gauges
+        mockMvc.perform(get("/actuator/prometheus"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("craft_sandbox_warm_idle")));
     }
 
     @Test

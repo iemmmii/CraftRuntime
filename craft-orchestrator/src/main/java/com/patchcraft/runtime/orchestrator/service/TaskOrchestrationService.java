@@ -3,6 +3,9 @@ package com.patchcraft.runtime.orchestrator.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Value;
 import com.patchcraft.runtime.common.contract.*;
 import com.patchcraft.runtime.common.exception.CraftRuntimeException;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
@@ -41,6 +44,9 @@ public class TaskOrchestrationService {
     private final CommandDispatcher commandDispatcher;
     private final SseEventBroadcaster sseBroadcaster;
     private final ObjectMapper objectMapper;
+    private final String defaultProxyBaseUrl;
+    private final String defaultPrimaryModel;
+    private final String defaultFastModel;
     private Clock clock = Clock.systemUTC();
 
     public TaskOrchestrationService(
@@ -51,7 +57,10 @@ public class TaskOrchestrationService {
             WarmSandboxPool sandboxPool,
             CommandDispatcher commandDispatcher,
             SseEventBroadcaster sseBroadcaster,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            @Value("${craft.llm-gateway.public-base-url:http://localhost:8080/v1}") String defaultProxyBaseUrl,
+            @Value("${craft.llm-gateway.primary-model:deepseek/deepseek-chat}") String defaultPrimaryModel,
+            @Value("${craft.llm-gateway.fast-model:deepseek/deepseek-chat}") String defaultFastModel
     ) {
         this.taskRepo = taskRepo;
         this.eventRepo = eventRepo;
@@ -61,6 +70,9 @@ public class TaskOrchestrationService {
         this.commandDispatcher = commandDispatcher;
         this.sseBroadcaster = sseBroadcaster;
         this.objectMapper = objectMapper;
+        this.defaultProxyBaseUrl = defaultProxyBaseUrl;
+        this.defaultPrimaryModel = defaultPrimaryModel;
+        this.defaultFastModel = defaultFastModel;
     }
 
     public void setClock(Clock clock) {
@@ -94,10 +106,10 @@ public class TaskOrchestrationService {
         taskRepo.save(task);
 
         LlmConfig llmConfig = new LlmConfig(
-                llmProxyBaseUrl != null ? llmProxyBaseUrl : "http://localhost:8080/v1",
+                llmProxyBaseUrl != null ? llmProxyBaseUrl : defaultProxyBaseUrl,
                 "internal-scoped-token",
-                primaryModel != null ? primaryModel : "deepseek/deepseek-chat",
-                primaryModel != null ? primaryModel : "deepseek/deepseek-chat"
+                primaryModel != null ? primaryModel : defaultPrimaryModel,
+                defaultFastModel
         );
         TaskCommand cmd = TaskCommand.start(
                 taskId,
@@ -260,7 +272,7 @@ public class TaskOrchestrationService {
                 task.getContainerId(),
                 req.getCheckpointId(),
                 decision,
-                new LlmConfig("http://localhost:8080/v1", "internal-scoped-token", "deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+                new LlmConfig(defaultProxyBaseUrl, "internal-scoped-token", defaultPrimaryModel, defaultFastModel),
                 new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
                 PolicyConfig.defaults()
         );
@@ -290,8 +302,15 @@ public class TaskOrchestrationService {
         forked.setTokenBudget(sourceTask.getTokenBudget());
         taskRepo.save(forked);
 
-        // Clone checkpoint under the new task ID with parent_checkpoint_id pointing to original
+        // Clone & rewrite checkpoint JSON for the forked child task so Python workers can resume cleanly
         String newCkptId = "ckpt_fork_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        String rewrittenStateJson = rewriteCheckpointForFork(
+                sourceCkpt.getStateJson(),
+                forkedTaskId,
+                newCkptId,
+                sourceCkpt.getCheckpointId(),
+                overrideInstruction
+        );
         AgentCheckpointEntity cloned = new AgentCheckpointEntity();
         cloned.setCheckpointId(newCkptId);
         cloned.setTaskId(forkedTaskId);
@@ -299,7 +318,7 @@ public class TaskOrchestrationService {
         cloned.setStepCount(sourceCkpt.getStepCount());
         cloned.setSeqId(0L);
         cloned.setStatus("RUNNING");
-        cloned.setStateJson(sourceCkpt.getStateJson());
+        cloned.setStateJson(rewrittenStateJson);
         cloned.setCreatedAt(Instant.now());
         checkpointRepo.save(cloned);
 
@@ -316,7 +335,7 @@ public class TaskOrchestrationService {
                 lease.containerId(),
                 newCkptId,
                 null,
-                new LlmConfig("http://localhost:8080/v1", "internal-scoped-token", "deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+                new LlmConfig(defaultProxyBaseUrl, "internal-scoped-token", defaultPrimaryModel, defaultFastModel),
                 LimitsConfig.defaults(),
                 PolicyConfig.defaults()
         );
@@ -374,8 +393,11 @@ public class TaskOrchestrationService {
     @Transactional(readOnly = true)
     public SseEmitter streamTaskEvents(String taskId, long lastEventId) {
         requireTask(taskId);
-        List<AgentEventEntity> backlog = eventRepo.findByTaskIdAndSeqIdGreaterThanOrderBySeqIdAsc(taskId, lastEventId);
-        return sseBroadcaster.subscribe(taskId, backlog);
+        return sseBroadcaster.subscribe(
+                taskId,
+                lastEventId,
+                () -> eventRepo.findByTaskIdAndSeqIdGreaterThanOrderBySeqIdAsc(taskId, lastEventId)
+        );
     }
 
     @Transactional(readOnly = true)
@@ -399,6 +421,52 @@ public class TaskOrchestrationService {
     @Transactional(readOnly = true)
     public List<ApprovalRequestEntity> listPendingApprovals() {
         return approvalRepo.findByStatusOrderByCreatedAtAsc("PENDING");
+    }
+
+    @Transactional(readOnly = true)
+    public ApprovalRequestEntity getApproval(String approvalId) {
+        return approvalRepo.findById(approvalId)
+                .orElseThrow(() -> new CraftRuntimeException("Approval request not found: " + approvalId));
+    }
+
+    private String rewriteCheckpointForFork(
+            String sourceStateJson,
+            String forkedTaskId,
+            String newCheckpointId,
+            String parentCheckpointId,
+            String overrideInstruction
+    ) {
+        try {
+            JsonNode parsed = objectMapper.readTree(sourceStateJson);
+            if (!(parsed instanceof ObjectNode node)) {
+                throw new IllegalArgumentException("Source checkpoint JSON is not an object");
+            }
+            node.put("task_id", forkedTaskId);
+            node.put("checkpoint_id", newCheckpointId);
+            node.put("parent_checkpoint_id", parentCheckpointId);
+            node.put("seq_id", 0);
+            node.put("status", "RUNNING");
+            node.put("created_at", Instant.now().toString());
+            node.putNull("pending_approval");
+
+            // Drop any terminal exit message or dangling unexecuted assistant tool_call from WAITING_APPROVAL
+            if (node.get("messages") instanceof ArrayNode messages && !messages.isEmpty()) {
+                JsonNode last = messages.get(messages.size() - 1);
+                String lastRole = last.path("role").asText("");
+                if ("exit".equals(lastRole) || ("assistant".equals(lastRole) && last.has("extra") && last.path("extra").has("actions"))) {
+                    messages.remove(messages.size() - 1);
+                }
+                if (overrideInstruction != null && !overrideInstruction.isBlank()) {
+                    ObjectNode userGuidance = objectMapper.createObjectNode();
+                    userGuidance.put("role", "user");
+                    userGuidance.put("content", "[Time-Travel Fork Instruction] " + overrideInstruction);
+                    messages.add(userGuidance);
+                }
+            }
+            return objectMapper.writeValueAsString(node);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Failed to rewrite checkpoint JSON for fork", e);
+        }
     }
 
     @Transactional

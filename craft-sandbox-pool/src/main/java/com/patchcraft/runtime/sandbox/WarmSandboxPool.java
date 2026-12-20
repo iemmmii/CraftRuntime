@@ -276,6 +276,8 @@ public class WarmSandboxPool implements AutoCloseable {
             for (String expId : expiredIds) {
                 activeLeases.remove(expId);
             }
+            // Account for expired containers until safeDestroy() finishes so borrow() cannot overshoot maxTotal
+            releasingCount += expiredIds.size();
             tracked.addAll(warmIdle);
         } finally {
             lock.unlock();
@@ -284,8 +286,17 @@ public class WarmSandboxPool implements AutoCloseable {
         int reaped = 0;
         for (String expId : expiredIds) {
             log.warn("Reaping expired sandbox lease container {}", expId);
-            safeDestroy(expId);
-            reaped++;
+            try {
+                safeDestroy(expId);
+                reaped++;
+            } finally {
+                lock.lock();
+                try {
+                    releasingCount--;
+                } finally {
+                    lock.unlock();
+                }
+            }
         }
 
         Set<String> liveManaged = adapter.listManagedContainers();
