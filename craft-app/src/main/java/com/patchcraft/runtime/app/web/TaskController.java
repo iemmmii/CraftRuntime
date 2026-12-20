@@ -52,7 +52,10 @@ public class TaskController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public AgentTaskEntity submitTask(@Valid @RequestBody SubmitTaskRequest req) {
+    public AgentTaskEntity submitTask(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @Valid @RequestBody SubmitTaskRequest req
+    ) {
         TenantContext.assertTenantAccess(req.tenantId());
         AgentTaskEntity task = orchestrationService.submitTask(
                 req.tenantId(),
@@ -62,7 +65,8 @@ public class TaskController {
                 null,
                 req.primaryModel(),
                 req.policy(),
-                req.callbackUrl()
+                req.callbackUrl(),
+                idempotencyKey
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         return task;

@@ -57,8 +57,12 @@ class SecurityAndWebhookIntegrationTest {
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error").value("UNAUTHORIZED"));
 
-        // 2. Tampered token -> 401
+        // 2. Tampered token & alg:none forged header -> 401
         mockMvc.perform(get("/api/tasks").header(HttpHeaders.AUTHORIZATION, "Bearer invalid.jwt.sig"))
+                .andExpect(status().isUnauthorized());
+        String algNoneHeader = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString("{\"alg\":\"none\",\"typ\":\"JWT\"}".getBytes());
+        String fakePayload = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString("{\"sub\":\"hacker\",\"tenant_id\":\"tenant-A\",\"exp\":9999999999}".getBytes());
+        mockMvc.perform(get("/api/tasks").header(HttpHeaders.AUTHORIZATION, "Bearer " + algNoneHeader + "." + fakePayload + ".sig"))
                 .andExpect(status().isUnauthorized());
 
         String tokenA = jwtTokenService.issueToken("tenant-A", "alice", Set.of("USER"), Duration.ofMinutes(10));
@@ -175,16 +179,28 @@ class SecurityAndWebhookIntegrationTest {
                         .content(payload))
                 .andExpect(status().isUnauthorized());
 
-        // Valid signature -> 202 Accepted & task launched
-        mockMvc.perform(post("/api/webhooks/github")
+        // Valid signature -> 202 Accepted & task launched; duplicate X-GitHub-Delivery returns IDENTICAL task_id!
+        MvcResult firstGh = mockMvc.perform(post("/api/webhooks/github")
                         .header("X-GitHub-Event", "issues")
+                        .header("X-GitHub-Delivery", "delivery-uuid-42")
                         .header("X-Hub-Signature-256", validSig)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(payload))
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.triggered").value(true))
                 .andExpect(jsonPath("$.issue_number").value(42))
-                .andExpect(jsonPath("$.task_id").isNotEmpty());
+                .andExpect(jsonPath("$.task_id").isNotEmpty())
+                .andReturn();
+        String firstTaskId = objectMapper.readTree(firstGh.getResponse().getContentAsString()).get("task_id").asText();
+
+        mockMvc.perform(post("/api/webhooks/github")
+                        .header("X-GitHub-Event", "issues")
+                        .header("X-GitHub-Delivery", "delivery-uuid-42")
+                        .header("X-Hub-Signature-256", validSig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.task_id").value(firstTaskId));
     }
 
     @Test

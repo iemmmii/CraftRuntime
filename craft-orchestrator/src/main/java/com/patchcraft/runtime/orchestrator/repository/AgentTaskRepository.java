@@ -9,9 +9,12 @@ import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 
 public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, String> {
     List<AgentTaskEntity> findByTenantIdOrderByCreatedAtDesc(String tenantId);
+
+    Optional<AgentTaskEntity> findByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey);
 
     List<AgentTaskEntity> findByStatusOrderByCreatedAtAsc(TaskStatus status);
 

@@ -70,6 +70,10 @@ public class JwtTokenService {
             throw new SecurityException("Malformed JWT format");
         }
         try {
+            JsonNode header = objectMapper.readTree(B64_URL_DEC.decode(parts[0]));
+            if (!"HS256".equals(header.path("alg").asText(""))) {
+                throw new SecurityException("Unsupported JWT alg (expected HS256)");
+            }
             String signingInput = parts[0] + "." + parts[1];
             byte[] expectedSig = signHmacSha256(signingInput);
             byte[] actualSig = B64_URL_DEC.decode(parts[2]);

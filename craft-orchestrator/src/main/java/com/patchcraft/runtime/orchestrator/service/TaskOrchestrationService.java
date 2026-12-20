@@ -106,7 +106,6 @@ public class TaskOrchestrationService {
         this.clock = clock;
     }
 
-    @Transactional
     public AgentTaskEntity submitTask(
             String tenantId,
             String repoUrl,
@@ -116,10 +115,9 @@ public class TaskOrchestrationService {
             String primaryModel,
             PolicyConfig policy
     ) {
-        return submitTask(tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl, primaryModel, policy, null);
+        return submitTask(tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl, primaryModel, policy, null, null);
     }
 
-    @Transactional
     public AgentTaskEntity submitTask(
             String tenantId,
             String repoUrl,
@@ -130,22 +128,84 @@ public class TaskOrchestrationService {
             PolicyConfig policy,
             String callbackUrl
     ) {
-        String taskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        AgentTaskEntity task = new AgentTaskEntity();
-        task.setTaskId(taskId);
-        task.setTenantId(tenantId);
-        task.setRepoUrl(repoUrl);
-        task.setCallbackUrl(callbackUrl != null && !callbackUrl.isBlank() ? callbackUrl.trim() : null);
-        task.setProblemStatement(problemStatement);
-        task.setStatus(TaskStatus.PENDING);
-        task.setTokenBudget(tokenBudget != null && tokenBudget > 0 ? tokenBudget : 120_000L);
-        taskRepo.save(task);
+        return submitTask(tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl, primaryModel, policy, callbackUrl, null);
+    }
 
-        transition(task, TaskStatus.ALLOCATING);
-        SandboxLease lease = sandboxPool.borrow(taskId);
-        task.setContainerId(lease.containerId());
-        transition(task, TaskStatus.RUNNING);
-        taskRepo.save(task);
+    /**
+     * Race-safe idempotent task submission:
+     * 1. Claims `(tenant_id, idempotency_key)` in a short REQUIRES_NEW transaction BEFORE borrowing a sandbox
+     *    or holding a DB connection across Docker CLI I/O.
+     * 2. Concurrent duplicate submissions with the same Idempotency-Key recover cleanly from SQL unique
+     *    constraint violation without allocating duplicate containers or dispatching duplicate commands.
+     */
+    public AgentTaskEntity submitTask(
+            String tenantId,
+            String repoUrl,
+            String problemStatement,
+            Long tokenBudget,
+            String llmProxyBaseUrl,
+            String primaryModel,
+            PolicyConfig policy,
+            String callbackUrl,
+            String idempotencyKey
+    ) {
+        String cleanIdem = (idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null;
+        if (cleanIdem != null) {
+            Optional<AgentTaskEntity> existing = readOnlyTx.execute(
+                    s -> taskRepo.findByTenantIdAndIdempotencyKey(tenantId, cleanIdem));
+            if (existing != null && existing.isPresent()) {
+                return existing.get();
+            }
+        }
+
+        String taskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        long effectiveBudget = tokenBudget != null && tokenBudget > 0 ? tokenBudget : 120_000L;
+        AgentTaskEntity claimed;
+        try {
+            claimed = requiresNewTx.execute(status -> {
+                AgentTaskEntity t = new AgentTaskEntity();
+                t.setTaskId(taskId);
+                t.setTenantId(tenantId);
+                t.setRepoUrl(repoUrl);
+                t.setCallbackUrl(callbackUrl != null && !callbackUrl.isBlank() ? callbackUrl.trim() : null);
+                t.setIdempotencyKey(cleanIdem);
+                t.setProblemStatement(problemStatement);
+                t.setStatus(TaskStatus.PENDING);
+                t.setTokenBudget(effectiveBudget);
+                return taskRepo.saveAndFlush(t);
+            });
+        } catch (DataIntegrityViolationException dupEx) {
+            if (cleanIdem != null) {
+                Optional<AgentTaskEntity> winner = readOnlyTx.execute(
+                        s -> taskRepo.findByTenantIdAndIdempotencyKey(tenantId, cleanIdem));
+                if (winner != null && winner.isPresent()) {
+                    return winner.get();
+                }
+            }
+            throw dupEx;
+        }
+
+        // Borrow sandbox container strictly outside DB transaction so HikariCP connections never stall on Docker I/O
+        SandboxLease lease;
+        try {
+            lease = sandboxPool.borrow(taskId);
+        } catch (RuntimeException borrowEx) {
+            requiresNewTx.executeWithoutResult(status -> taskRepo.findById(taskId).ifPresent(t -> {
+                if (!t.getStatus().isTerminal()) {
+                    transition(t, TaskStatus.FAILED);
+                    taskRepo.save(t);
+                }
+            }));
+            throw borrowEx;
+        }
+
+        AgentTaskEntity runningTask = requiresNewTx.execute(status -> {
+            AgentTaskEntity t = requireTask(taskId);
+            transition(t, TaskStatus.ALLOCATING);
+            t.setContainerId(lease.containerId());
+            transition(t, TaskStatus.RUNNING);
+            return taskRepo.saveAndFlush(t);
+        });
 
         LlmConfig llmConfig = new LlmConfig(
                 llmProxyBaseUrl != null ? llmProxyBaseUrl : defaultProxyBaseUrl,
@@ -159,11 +219,11 @@ public class TaskOrchestrationService {
                 lease.containerId(),
                 problemStatement,
                 llmConfig,
-                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
+                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, effectiveBudget), 3.0, 60),
                 policy != null ? policy : PolicyConfig.defaults()
         );
         commandDispatcher.dispatch(cmd);
-        return task;
+        return runningTask != null ? runningTask : claimed;
     }
 
     /**

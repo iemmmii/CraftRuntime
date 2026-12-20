@@ -47,6 +47,7 @@ public class GitHubWebhookController {
     @PostMapping("/github")
     public ResponseEntity<Map<String, Object>> handleGitHubWebhook(
             @RequestHeader(value = "X-GitHub-Event", defaultValue = "") String eventType,
+            @RequestHeader(value = "X-GitHub-Delivery", required = false) String deliveryId,
             @RequestHeader(value = "X-Hub-Signature-256", required = false) String signatureHeader,
             @RequestBody String rawBody
     ) throws Exception {
@@ -72,6 +73,9 @@ public class GitHubWebhookController {
         String title = root.path("issue").path("title").asText("");
         String body = root.path("issue").path("body").asText("");
         String commentsUrl = root.path("issue").path("comments_url").asText(null);
+        String idempotencyKey = (deliveryId != null && !deliveryId.isBlank())
+                ? "gh-delivery:" + deliveryId.trim()
+                : null;
 
         String problemStatement = "GitHub Issue #" + issueNumber + ": " + title + "\n\n" + body;
         AgentTaskEntity task = orchestrationService.submitTask(
@@ -82,7 +86,8 @@ public class GitHubWebhookController {
                 null,
                 null,
                 null,
-                commentsUrl
+                commentsUrl,
+                idempotencyKey
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
 

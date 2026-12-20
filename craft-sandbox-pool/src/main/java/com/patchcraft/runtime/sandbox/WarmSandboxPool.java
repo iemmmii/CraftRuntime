@@ -104,91 +104,110 @@ public class WarmSandboxPool implements AutoCloseable {
 
     /**
      * Borrows a sandbox container for `taskId`, preferring a pre-warmed idle container.
-     * Blocks up to `borrowTimeoutMs` when pool is at `maxTotal` capacity.
+     * Performs all blocking Docker CLI health-check / create / destroy I/O strictly OUTSIDE `lock`
+     * while preserving `warmIdle + activeLeases + creatingCount + releasingCount <= maxTotal`.
      */
     public SandboxLease borrow(String taskId) {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(props.getBorrowTimeoutMs());
-        boolean needColdCreate = false;
 
-        lock.lock();
-        try {
-            while (true) {
-                // 1. Prefer warm idle container (zero cold start)
-                while (!warmIdle.isEmpty()) {
-                    String candidate = warmIdle.pollFirst();
-                    if (adapter.isHealthy(candidate)) {
-                        Instant now = clock.instant();
-                        SandboxLease lease = new SandboxLease(
-                                candidate,
-                                taskId,
-                                now,
-                                now.plusSeconds(props.getLeaseTimeoutSeconds()),
-                                true
-                        );
-                        activeLeases.put(candidate, lease);
-                        warmPoolHits.incrementAndGet();
-                        scheduleAsyncReplenish();
-                        return lease;
+        while (true) {
+            String warmCandidate = null;
+            boolean needColdCreate = false;
+
+            lock.lock();
+            try {
+                if (!warmIdle.isEmpty()) {
+                    warmCandidate = warmIdle.pollFirst();
+                    // Keep slot accounted for while probing container health outside the lock
+                    releasingCount++;
+                } else {
+                    int currentTotal = warmIdle.size() + activeLeases.size() + creatingCount + releasingCount;
+                    if (currentTotal < props.getMaxTotal()) {
+                        creatingCount++;
+                        needColdCreate = true;
                     } else {
-                        safeDestroy(candidate);
+                        long remaining = deadlineNanos - System.nanoTime();
+                        if (remaining <= 0) {
+                            throw new SandboxPoolExhaustedException(
+                                    "Sandbox pool exhausted (maxTotal=" + props.getMaxTotal() + ") for task " + taskId);
+                        }
+                        try {
+                            slotAvailable.awaitNanos(remaining);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new SandboxPoolExhaustedException("Interrupted while waiting for sandbox container");
+                        }
+                        continue;
                     }
                 }
-
-                // 2. Otherwise cold-create if total < maxTotal
-                int currentTotal = warmIdle.size() + activeLeases.size() + creatingCount + releasingCount;
-                if (currentTotal < props.getMaxTotal()) {
-                    creatingCount++;
-                    needColdCreate = true;
-                    break;
-                }
-
-                // 3. Pool is full -> wait until release or timeout
-                long remaining = deadlineNanos - System.nanoTime();
-                if (remaining <= 0) {
-                    throw new SandboxPoolExhaustedException(
-                            "Sandbox pool exhausted (maxTotal=" + props.getMaxTotal() + ") for task " + taskId);
-                }
-                try {
-                    slotAvailable.awaitNanos(remaining);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new SandboxPoolExhaustedException("Interrupted while waiting for sandbox container");
-                }
-            }
-        } finally {
-            lock.unlock();
-        }
-
-        if (needColdCreate) {
-            String cid = null;
-            try {
-                cid = adapter.createWarmContainer(props);
-                totalCreated.incrementAndGet();
             } finally {
-                lock.lock();
+                lock.unlock();
+            }
+
+            if (warmCandidate != null) {
+                boolean healthy = false;
                 try {
-                    creatingCount--;
-                    if (cid != null) {
-                        Instant now = clock.instant();
-                        SandboxLease lease = new SandboxLease(
-                                cid,
-                                taskId,
-                                now,
-                                now.plusSeconds(props.getLeaseTimeoutSeconds()),
-                                false
-                        );
-                        activeLeases.put(cid, lease);
-                        coldStarts.incrementAndGet();
-                        return lease;
-                    } else {
-                        slotAvailable.signalAll();
+                    healthy = adapter.isHealthy(warmCandidate);
+                    if (!healthy) {
+                        safeDestroy(warmCandidate);
                     }
                 } finally {
-                    lock.unlock();
+                    lock.lock();
+                    try {
+                        releasingCount--;
+                        if (healthy) {
+                            Instant now = clock.instant();
+                            SandboxLease lease = new SandboxLease(
+                                    warmCandidate,
+                                    taskId,
+                                    now,
+                                    now.plusSeconds(props.getLeaseTimeoutSeconds()),
+                                    true
+                            );
+                            activeLeases.put(warmCandidate, lease);
+                            warmPoolHits.incrementAndGet();
+                            scheduleAsyncReplenish();
+                            return lease;
+                        }
+                        slotAvailable.signalAll();
+                    } finally {
+                        lock.unlock();
+                    }
                 }
+                continue;
+            }
+
+            if (needColdCreate) {
+                String cid = null;
+                try {
+                    cid = adapter.createWarmContainer(props);
+                    totalCreated.incrementAndGet();
+                } finally {
+                    lock.lock();
+                    try {
+                        creatingCount--;
+                        if (cid != null) {
+                            Instant now = clock.instant();
+                            SandboxLease lease = new SandboxLease(
+                                    cid,
+                                    taskId,
+                                    now,
+                                    now.plusSeconds(props.getLeaseTimeoutSeconds()),
+                                    false
+                            );
+                            activeLeases.put(cid, lease);
+                            coldStarts.incrementAndGet();
+                            return lease;
+                        } else {
+                            slotAvailable.signalAll();
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
+                }
+                throw new SandboxPoolExhaustedException("Failed to allocate sandbox container for task " + taskId);
             }
         }
-        throw new SandboxPoolExhaustedException("Failed to allocate sandbox container for task " + taskId);
     }
 
     /**

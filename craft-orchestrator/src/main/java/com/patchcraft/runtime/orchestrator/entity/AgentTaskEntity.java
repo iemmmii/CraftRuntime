@@ -24,6 +24,9 @@ public class AgentTaskEntity {
     @Column(name = "callback_url", length = 512)
     private String callbackUrl;
 
+    @Column(name = "idempotency_key", length = 128)
+    private String idempotencyKey;
+
     @Column(name = "problem_statement", nullable = false, columnDefinition = "TEXT")
     private String problemStatement;
 
@@ -85,6 +88,8 @@ public class AgentTaskEntity {
     public void setRepoUrl(String repoUrl) { this.repoUrl = repoUrl; }
     public String getCallbackUrl() { return callbackUrl; }
     public void setCallbackUrl(String callbackUrl) { this.callbackUrl = callbackUrl; }
+    public String getIdempotencyKey() { return idempotencyKey; }
+    public void setIdempotencyKey(String idempotencyKey) { this.idempotencyKey = idempotencyKey; }
     public String getProblemStatement() { return problemStatement; }
     public void setProblemStatement(String problemStatement) { this.problemStatement = problemStatement; }
     public TaskStatus getStatus() { return status; }

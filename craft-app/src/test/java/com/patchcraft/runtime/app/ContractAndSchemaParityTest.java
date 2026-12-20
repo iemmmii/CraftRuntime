@@ -66,7 +66,8 @@ class ContractAndSchemaParityTest {
         Pattern forbiddenNonMySqlType = Pattern.compile("\\b(CLOB|NCLOB|NVARCHAR2|SERIAL)\\b", Pattern.CASE_INSENSITIVE);
         for (String migration : new String[]{
                 "db/migration/V1__init_craft_runtime.sql",
-                "db/migration/V2__webhook_outbox.sql"
+                "db/migration/V2__webhook_outbox.sql",
+                "db/migration/V3__task_idempotency_key.sql"
         }) {
             String sql = new ClassPathResource(migration).getContentAsString(StandardCharsets.UTF_8);
             assertThat(forbiddenNonMySqlType.matcher(sql).find())

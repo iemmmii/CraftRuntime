@@ -161,4 +161,51 @@ class TaskConcurrencyAndIdempotencyTest {
 
         orchestrationService.cancelTask(taskId);
     }
+
+    @Test
+    void twelveConcurrentDuplicateTaskSubmissionsWithSameIdempotencyKeyAllocateSingleTask() throws Exception {
+        int threads = 12;
+        String idemKey = "idem-storm-key-001";
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch go = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Future<AgentTaskEntity>> futures = new ArrayList<>();
+
+        try {
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    go.await(5, TimeUnit.SECONDS);
+                    return orchestrationService.submitTask(
+                            "tenant-idem",
+                            "https://github.com/iemmmii/PatchCraft.git",
+                            "Deduplicate concurrent retry storm",
+                            50_000L,
+                            null,
+                            null,
+                            null,
+                            null,
+                            idemKey
+                    );
+                }));
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            go.countDown();
+
+            String canonicalTaskId = null;
+            for (Future<AgentTaskEntity> f : futures) {
+                AgentTaskEntity t = f.get(10, TimeUnit.SECONDS);
+                assertThat(t).isNotNull();
+                if (canonicalTaskId == null) {
+                    canonicalTaskId = t.getTaskId();
+                } else {
+                    assertThat(t.getTaskId()).isEqualTo(canonicalTaskId);
+                }
+            }
+            assertThat(canonicalTaskId).isNotNull();
+            orchestrationService.cancelTask(canonicalTaskId);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }
