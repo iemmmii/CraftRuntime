@@ -53,4 +53,26 @@ class WebhookUrlValidatorTest {
         assertThatThrownBy(() -> dev.validateOrThrow("ftp://127.0.0.1/file"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void webhookDeliveryClientRefusesHttp302RedirectSsrfBypass() throws Exception {
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/redirect", exchange -> {
+                exchange.getResponseHeaders().add("Location", "http://169.254.169.254/latest/meta-data/");
+                exchange.sendResponseHeaders(302, -1);
+                exchange.close();
+            });
+            server.start();
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/redirect";
+            RestClientWebhookDeliveryClient client = new RestClientWebhookDeliveryClient(
+                    java.time.Duration.ofSeconds(2), java.time.Duration.ofSeconds(3));
+            assertThatThrownBy(() -> client.postJson(url, "{\"ok\":true}", "idem-redirect-test"))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("302");
+        } finally {
+            server.stop(0);
+        }
+    }
 }

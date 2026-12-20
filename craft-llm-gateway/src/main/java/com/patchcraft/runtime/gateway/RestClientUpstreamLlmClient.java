@@ -3,15 +3,30 @@ package com.patchcraft.runtime.gateway;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.util.Map;
 
 public class RestClientUpstreamLlmClient implements UpstreamLlmClient {
     private final RestClient restClient;
 
     public RestClientUpstreamLlmClient() {
-        this.restClient = RestClient.builder().build();
+        this(Duration.ofSeconds(10), Duration.ofSeconds(90));
+    }
+
+    public RestClientUpstreamLlmClient(Duration connectTimeout, Duration readTimeout) {
+        HttpClient httpClient = HttpClient.newBuilder()
+                .connectTimeout(connectTimeout)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(httpClient);
+        factory.setReadTimeout(readTimeout);
+        this.restClient = RestClient.builder()
+                .requestFactory(factory)
+                .build();
     }
 
     @Override
