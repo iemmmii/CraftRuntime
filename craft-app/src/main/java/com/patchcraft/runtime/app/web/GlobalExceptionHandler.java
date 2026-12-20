@@ -6,6 +6,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.client.HttpClientErrorException;
 
 import java.util.Map;
 
@@ -54,6 +55,14 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Map<String, Object>> handleForbidden(TenantContext.TenantAccessDeniedException ex) {
         return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
                 "error", "FORBIDDEN",
+                "message", ex.getMessage()
+        ));
+    }
+
+    @ExceptionHandler(HttpClientErrorException.class)
+    public ResponseEntity<Map<String, Object>> handleUpstreamClientError(HttpClientErrorException ex) {
+        return ResponseEntity.status(ex.getStatusCode()).body(Map.of(
+                "error", "UPSTREAM_CLIENT_ERROR",
                 "message", ex.getMessage()
         ));
     }

@@ -7,7 +7,7 @@ services:
     ports:
       - "3306:3306"
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-pcraft_root_password"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -17,6 +17,11 @@ services:
     ports:
       - "6379:6379"
     command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   jaeger:
     image: jaegertracing/all-in-one:1.58
@@ -31,3 +36,47 @@ services:
       - "9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  # Full-stack deployment profile: `docker compose --profile full up -d --build`
+  craft-runtime:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DB: craft_runtime
+      MYSQL_USER: root
+      MYSQL_PASSWORD: craft_root_password
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JAEGER_HOST: jaeger
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_API_BASE: ${DEEPSEEK_API_BASE:-https://api.deepseek.com}
+      CRAFT_SANDBOX_USE_DOCKER_CLI: "false"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
+
+  patchcraft-worker:
+    profiles: ["full"]
+    build:
+      context: ../patchcraft
+      dockerfile: Dockerfile
+    environment:
+      PATCHCRAFT_REDIS_URL: redis://redis:6379/0
+      PATCHCRAFT_CONTROL_PLANE_URL: http://craft-runtime:8080
+      PATCHCRAFT_CONSUMER_NAME: patchcraft-worker-1
+    depends_on:
+      redis:
+        condition: service_healthy
+      craft-runtime:
+        condition: service_healthy

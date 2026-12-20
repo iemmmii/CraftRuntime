@@ -2,7 +2,12 @@ global:
   scrape_interval: 10s
 
 scrape_configs:
-  - job_name: craft-runtime
+  - job_name: craft-runtime-compose
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["craft-runtime:8080"]
+
+  - job_name: craft-runtime-host
     metrics_path: /actuator/prometheus
     static_configs:
       - targets: ["host.docker.internal:8080"]

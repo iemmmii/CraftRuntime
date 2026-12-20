@@ -1,6 +1,6 @@
 # CraftRuntime — Distributed Coding Agent Orchestrator & Sandbox Control Plane
 
-**CraftRuntime** is **Project 2 (Java 17 + Spring Boot 3)** of the **PatchCraft × CraftRuntime** engineering suite. It elevates the Python autonomous coding engine ([PatchCraft](https://github.com/iemmmii/PatchCraft)) into a multi-tenant, resilient, observable, production-ready cloud runtime.
+**CraftRuntime** is **Project 2 (Java 17 + Spring Boot 3.3.5)** of the **PatchCraft × CraftRuntime** engineering suite. It elevates the Python autonomous coding engine ([PatchCraft](https://github.com/iemmmii/PatchCraft)) into a multi-tenant, resilient, observable, production-ready cloud runtime.
 
 ---
 
@@ -10,10 +10,13 @@
 craft-runtime/
 ├── craft-common/         # Java 17 Records matching contracts/*.schema.json 1:1 + domain exceptions
 ├── craft-sandbox-pool/   # Thread-safe Docker Warm Container Pool + resource isolation + Zombie Reaper
-├── craft-orchestrator/   # Optimistic-lock State Machine, idempotent Event Sourcing, SSE replay, HITL & Time-Travel
+├── craft-orchestrator/   # Optimistic-lock State Machine, idempotent Event Sourcing, Redis Stream DLQ, SSE replay, HITL & Time-Travel
 ├── craft-llm-gateway/    # OpenAI-Compatible Proxy, role-based routing, Token Bucket, 402 Budget Guard & Resilience4j
 ├── craft-registry/       # MCP Server manifest validator, SHA-256 checksum & version registry
-└── craft-app/            # Spring Boot 3 executable app, Flyway migrations, REST/SSE APIs & Web Trace Console
+├── craft-app/            # Spring Boot 3 app, Flyway migrations, JWT/Webhook security, OpenAPI 3, OTel/Prometheus & Web Console
+├── Dockerfile            # Multi-stage Maven build -> non-root eclipse-temurin:17-jre-alpine image
+├── docker-compose.yml    # Backing services (MySQL 8, Redis 7, Jaeger, Prometheus) + `--profile full` stack
+└── prometheus.yml        # Prometheus scrape config for `/actuator/prometheus`
 ```
 
 ---
@@ -21,39 +24,50 @@ craft-runtime/
 ## Key Backend Engineering Highlights
 
 1. **Docker Warm Container Pool & Zombie Reaper (`craft-sandbox-pool`)**
-   - `WarmSandboxPool` uses a fair `ReentrantLock` + `Condition` to pre-warm idle containers, enforce a strict `maxTotal` ceiling under concurrency, recycle workspaces (`resetWorkspace`) to eliminate cold starts, and run a scheduled Reaper (`reapExpiredAndZombieContainers`) that reclaims both expired leases and orphaned containers labeled `managed-by=craft-runtime`.
+   - `WarmSandboxPool` uses a fair `ReentrantLock` + `Condition` with `creatingCount` and `releasingCount` reservations to enforce a mathematical `maxTotal` ceiling under concurrency (verified via 20-thread stress test), recycle workspaces (`resetWorkspace`), and run a scheduled Reaper (`reapExpiredAndZombieContainers`) that reclaims both expired leases and orphaned containers labeled `managed-by=craft-runtime`.
    - `ProcessDockerClientAdapter` enforces `--cpus`, `--memory`, `--pids-limit`, `--cap-drop ALL`, `--security-opt no-new-privileges`, and `--network none`.
-2. **Event Sourcing & SSE `Last-Event-ID` Incremental Resume (`craft-orchestrator`)**
+2. **Event Sourcing, Redis Stream DLQ & Race-Free SSE Replay (`craft-orchestrator`)**
    - Every worker event is persisted idempotently via `UNIQUE(task_id, seq_id)` (`agent_event`) while `AgentTaskEntity` uses JPA `@Version` optimistic locking and a strict directed `TaskStateMachine`.
-   - Reconnecting browsers pass `Last-Event-ID` to `GET /api/tasks/{taskId}/events`; `SseEventBroadcaster` replays exact missed events from DB before streaming live events.
+   - `RedisStreamEventConsumer` consumes `agent:events` via Consumer Group with explicit `XACK` and automatic Dead-Letter Queue (`agent:events:dlq`) routing for malformed/poison records.
+   - `SseEventBroadcaster` registers subscribers under a per-subscriber lock before loading DB backlog and tracks `lastSentSeqId`, guaranteeing zero missed events and zero duplicates on `Last-Event-ID` reconnects.
 3. **Stateless HITL Async Suspend/Resume & Time-Travel Forking (`craft-orchestrator`)**
-   - High-risk worker commands emit `APPROVAL_REQUIRED` + `CheckpointState`, moving the task to `WAITING_APPROVAL` while the Python worker exits immediately (zero blocked worker threads).
+   - High-risk worker commands emit `APPROVAL_REQUIRED` + `CheckpointState`, moving the task to `WAITING_APPROVAL` while the Python worker exits immediately (zero blocked worker threads) + scheduled approval expiry sweeper.
    - Approving via `POST /api/approvals/{approvalId}/decision` transitions `WAITING_APPROVAL -> RESUMING` and dispatches a `RESUME` `TaskCommand` to any idle worker.
-   - `POST /api/tasks/{taskId}/fork` clones any historical checkpoint (`parent_checkpoint_id` DAG) into a branched child task for Time-Travel debugging.
+   - `POST /api/tasks/{taskId}/fork` clones any historical checkpoint (`parent_checkpoint_id` DAG), rewriting `task_id`/`status`/`seq_id`/override instruction cleanly for Time-Travel debugging.
 4. **OpenAI-Compatible LLM Proxy Gateway (`craft-llm-gateway`)**
-   - `POST /v1/chat/completions` inspects `X-Task-Id`, `X-Tenant-Id`, and `X-Agent-Role` to perform role-based routing (`compressor`/`subagent` -> fast model; `planner`/`executor` -> primary model), per-tenant Token Bucket rate limiting (`HTTP 429`), per-task atomic token budget enforcement (`HTTP 402`), Resilience4j CircuitBreaker + Retry + fallback failover, and Micrometer token/cache-hit metrics.
-5. **Embedded Web Trace & Approval Console (`craft-app`)**
-   - Served at `http://localhost:8080/` with real-time SSE timeline, Sandbox Pool metrics bar, and one-click HITL Approve/Reject controls.
+   - `POST /v1/chat/completions` inspects `X-Task-Id`, `X-Tenant-Id`, and `X-Agent-Role` to perform role-based routing (`compressor`/`subagent` -> fast model; `planner`/`executor` -> primary model), per-tenant Token Bucket rate limiting (`HTTP 429`), per-task atomic token budget enforcement (`HTTP 402`), and Resilience4j CircuitBreaker + Retry + fallback failover (non-429 `4xx` fail fast without retrying or tripping the circuit breaker; `OPEN` breaker short-circuits immediately to fallback).
+5. **Security, Observability & Developer Experience (`craft-app`)**
+   - HS256 JWT authentication + `TenantContext` cross-tenant IDOR protection (`401`/`403`) and GitHub HMAC-SHA256 webhook verification (`X-Hub-Signature-256`).
+   - Prometheus metrics (`/actuator/prometheus` with live `craft_sandbox_*` Gauges and LLM token/cache Counters) + OpenTelemetry OTLP tracing export to Jaeger.
+   - Interactive **OpenAPI 3 / Swagger UI** at `/swagger-ui/index.html` (`/v3/api-docs`) and embedded **Web Trace & Approval Console** at `/`.
 
 ---
 
 ## Quick Start
 
-### Run Full Unit, Concurrency & Spring Boot Integration Tests
+### Run Full Unit, Concurrency, DLQ, Chaos & Spring Boot Integration Tests
 
 ```powershell
-mvn test
+mvn package
 ```
 
-### Start Locally (H2 Dev Mode + Embedded Web Console)
+### Start Locally (H2 Dev Mode + Web Console + Swagger UI)
 
 ```powershell
 mvn -pl craft-app spring-boot:run
-# Open http://localhost:8080/
+# Web Console:  http://localhost:8080/
+# Swagger UI:   http://localhost:8080/swagger-ui/index.html
+# Metrics:      http://localhost:8080/actuator/prometheus
 ```
 
-### Start Production Backing Services (MySQL 8 + Redis 7 + Jaeger)
+### Start Backing Services (MySQL 8 + Redis 7 + Jaeger + Prometheus)
 
 ```powershell
 docker compose up -d
+```
+
+### Start Full Distributed Stack (Control Plane + PatchCraft Python Worker + Infra)
+
+```powershell
+docker compose --profile full up -d --build
 ```

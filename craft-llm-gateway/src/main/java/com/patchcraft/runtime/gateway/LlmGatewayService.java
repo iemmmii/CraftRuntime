@@ -1,6 +1,7 @@
 package com.patchcraft.runtime.gateway;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.retry.Retry;
@@ -105,7 +106,9 @@ public class LlmGatewayService {
             );
             response = decorated.get();
         } catch (RuntimeException primaryEx) {
-            if (props.getFallbackBaseUrl() != null && !props.getFallbackBaseUrl().isBlank()) {
+            boolean shouldFallback = !(primaryEx instanceof HttpClientErrorException clientEx)
+                    || clientEx.getStatusCode().value() == 429;
+            if (shouldFallback && props.getFallbackBaseUrl() != null && !props.getFallbackBaseUrl().isBlank()) {
                 log.warn("Primary LLM upstream failed for task {}, switching to fallback: {}", taskId, primaryEx.getMessage());
                 fallbackCounter.increment();
                 usedFallback = true;
@@ -137,6 +140,10 @@ public class LlmGatewayService {
     }
 
     private static boolean isRetryableUpstreamError(Throwable ex) {
+        if (ex instanceof CallNotPermittedException) {
+            // Circuit breaker is OPEN: short-circuit immediately to fallback without sleeping/retrying
+            return false;
+        }
         if (ex instanceof HttpClientErrorException clientEx) {
             // Only retry 429 rate limits; never retry 400/401/403/404 client errors
             return clientEx.getStatusCode().value() == 429;

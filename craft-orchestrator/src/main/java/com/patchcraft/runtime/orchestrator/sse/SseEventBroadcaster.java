@@ -27,7 +27,7 @@ public class SseEventBroadcaster {
     private final Map<String, CopyOnWriteArrayList<Subscriber>> subscribers = new ConcurrentHashMap<>();
 
     public SseEmitter subscribe(String taskId, long afterSeqId, Supplier<List<AgentEventEntity>> backlogLoader) {
-        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
+        SseEmitter emitter = createEmitter(SSE_TIMEOUT_MS);
         Subscriber sub = new Subscriber(emitter, afterSeqId);
         CopyOnWriteArrayList<Subscriber> list = subscribers.computeIfAbsent(taskId, k -> new CopyOnWriteArrayList<>());
 
@@ -72,6 +72,10 @@ public class SseEventBroadcaster {
     public int activeSubscribers(String taskId) {
         CopyOnWriteArrayList<Subscriber> list = subscribers.get(taskId);
         return list == null ? 0 : list.size();
+    }
+
+    protected SseEmitter createEmitter(long timeoutMs) {
+        return new SseEmitter(timeoutMs);
     }
 
     private void removeSubscriber(String taskId, Subscriber sub) {

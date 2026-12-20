@@ -213,6 +213,13 @@ class CraftRuntimeIntegrationTest {
         mockMvc.perform(get("/actuator/prometheus"))
                 .andExpect(status().isOk())
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("craft_sandbox_warm_idle")));
+
+        // 9. Verify OpenAPI 3 spec is published and documents core control-plane & gateway routes
+        mockMvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.info.title").value("CraftRuntime Control Plane API"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("/api/tasks")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("/v1/chat/completions")));
     }
 
     @Test
