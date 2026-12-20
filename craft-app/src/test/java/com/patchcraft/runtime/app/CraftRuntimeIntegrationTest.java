@@ -275,6 +275,21 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(jsonPath("$.staleTasksRecovered").isNumber())
                 .andExpect(jsonPath("$.expiredApprovalsCancelled").isNumber())
                 .andExpect(jsonPath("$.containersReaped").isNumber());
+
+        // 12. Verify Tenant Usage Snapshot & Flyway V4 Immutable Audit Trail
+        mockMvc.perform(get("/api/tenants/{tenantId}/usage", "tenant-alpha"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenantId").value("tenant-alpha"))
+                .andExpect(jsonPath("$.totalTasks").value(2))
+                .andExpect(jsonPath("$.totalTokensUsed").value(1500));
+
+        mockMvc.perform(get("/api/system/audit")
+                        .param("tenantId", "tenant-alpha")
+                        .param("action", "APPROVAL_DECIDED"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].action").value("APPROVAL_DECIDED"))
+                .andExpect(jsonPath("$.content[0].actor").value("tech-lead"))
+                .andExpect(jsonPath("$.content[0].requestId").isNotEmpty());
     }
 
     @Test

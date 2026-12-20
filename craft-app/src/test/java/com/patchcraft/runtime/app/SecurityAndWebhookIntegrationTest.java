@@ -150,6 +150,21 @@ class SecurityAndWebhookIntegrationTest {
                                 {"model": "deepseek-chat", "messages": [{"role": "user", "content": "steal tenant A task"}]}
                                 """))
                 .andExpect(status().isForbidden());
+
+        // 8. Tenant Usage IDOR & Admin-only Audit Trail / MCP Registry guards
+        mockMvc.perform(get("/api/tenants/tenant-A/usage")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenantId").value("tenant-A"));
+        mockMvc.perform(get("/api/tenants/tenant-A/usage")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/system/audit")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/system/audit")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk());
     }
 
     @Test

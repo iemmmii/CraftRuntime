@@ -774,6 +774,23 @@ public class TaskOrchestrationService {
         );
     }
 
+    @Transactional(readOnly = true)
+    public TenantUsageSnapshot getTenantUsage(String tenantId) {
+        Map<String, Long> tasksByStatus = new LinkedHashMap<>();
+        for (TaskStatus st : TaskStatus.values()) {
+            tasksByStatus.put(st.name(), taskRepo.countByTenantIdAndStatus(tenantId, st));
+        }
+        return new TenantUsageSnapshot(
+                tenantId,
+                taskRepo.countByTenantId(tenantId),
+                taskRepo.countByTenantIdAndStatusIn(tenantId, ACTIVE_STATUSES),
+                maxActiveTasksPerTenant,
+                tasksByStatus,
+                taskRepo.sumTokensUsedByTenantId(tenantId),
+                taskRepo.sumCostUsdByTenantId(tenantId)
+        );
+    }
+
     private void enforceTenantConcurrencyQuota(String tenantId) {
         long activeCount = taskRepo.countByTenantIdAndStatusIn(tenantId, ACTIVE_STATUSES);
         if (activeCount >= maxActiveTasksPerTenant) {

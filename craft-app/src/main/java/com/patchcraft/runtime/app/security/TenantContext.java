@@ -19,6 +19,12 @@ public final class TenantContext {
         CURRENT.remove();
     }
 
+    public static String currentActor() {
+        return current()
+                .map(p -> p.subject() != null && !p.subject().isBlank() ? p.subject() : p.tenantId())
+                .orElse("console-operator");
+    }
+
     public static void assertTenantAccess(String resourceTenantId) {
         current().ifPresent(principal -> {
             if (!principal.isAdmin() && !principal.tenantId().equals(resourceTenantId)) {

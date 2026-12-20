@@ -8,6 +8,7 @@ import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
+import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import jakarta.validation.Valid;
@@ -19,6 +20,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/tasks")
@@ -26,15 +28,18 @@ public class TaskController {
     private final TaskOrchestrationService orchestrationService;
     private final TaskBudgetTracker budgetTracker;
     private final WebhookOutboxService outboxService;
+    private final AuditLogService auditLogService;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
             TaskBudgetTracker budgetTracker,
-            WebhookOutboxService outboxService
+            WebhookOutboxService outboxService,
+            AuditLogService auditLogService
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
         this.outboxService = outboxService;
+        this.auditLogService = auditLogService;
     }
 
     public record SubmitTaskRequest(
@@ -71,6 +76,13 @@ public class TaskController {
                 idempotencyKey
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
+        auditLogService.record(
+                task.getTenantId(),
+                TenantContext.currentActor(),
+                "TASK_SUBMITTED",
+                task.getTaskId(),
+                Map.of("token_budget", task.getTokenBudget(), "status", task.getStatus().name())
+        );
         return task;
     }
 
@@ -139,13 +151,29 @@ public class TaskController {
         AgentTaskEntity forked = orchestrationService.forkFromCheckpoint(
                 taskId, req.checkpointId(), req.overrideInstruction());
         budgetTracker.setBudget(forked.getTaskId(), forked.getTokenBudget());
+        auditLogService.record(
+                forked.getTenantId(),
+                TenantContext.currentActor(),
+                "TASK_FORKED",
+                forked.getTaskId(),
+                Map.of("parent_task_id", taskId, "checkpoint_id", req.checkpointId())
+        );
         return forked;
     }
 
     @PostMapping("/{taskId}/cancel")
     public AgentTaskEntity cancelTask(@PathVariable String taskId) {
-        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
-        return orchestrationService.cancelTask(taskId);
+        AgentTaskEntity existing = orchestrationService.getTask(taskId);
+        TenantContext.assertTenantAccess(existing.getTenantId());
+        AgentTaskEntity cancelled = orchestrationService.cancelTask(taskId);
+        auditLogService.record(
+                cancelled.getTenantId(),
+                TenantContext.currentActor(),
+                "TASK_CANCELLED",
+                cancelled.getTaskId(),
+                Map.of("status", cancelled.getStatus().name())
+        );
+        return cancelled;
     }
 
     @GetMapping("/{taskId}/outbox")

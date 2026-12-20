@@ -4,19 +4,23 @@ import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.contract.ApprovalDecision;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.ApprovalRequestEntity;
+import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/approvals")
 public class ApprovalController {
     private final TaskOrchestrationService orchestrationService;
+    private final AuditLogService auditLogService;
 
-    public ApprovalController(TaskOrchestrationService orchestrationService) {
+    public ApprovalController(TaskOrchestrationService orchestrationService, AuditLogService auditLogService) {
         this.orchestrationService = orchestrationService;
+        this.auditLogService = auditLogService;
     }
 
     @GetMapping("/pending")
@@ -43,6 +47,15 @@ public class ApprovalController {
                 decision.comment(),
                 decision.reviewerId()
         );
-        return orchestrationService.submitApprovalDecision(approvalId, normalized);
+        ApprovalRequestEntity updated = orchestrationService.submitApprovalDecision(approvalId, normalized);
+        auditLogService.record(
+                ownerTask.getTenantId(),
+                decision.reviewerId() != null && !decision.reviewerId().isBlank()
+                        ? decision.reviewerId() : TenantContext.currentActor(),
+                "APPROVAL_DECIDED",
+                approvalId,
+                Map.of("task_id", ownerTask.getTaskId(), "approved", decision.approved())
+        );
+        return updated;
     }
 }

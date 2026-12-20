@@ -1,14 +1,18 @@
 package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.app.security.TenantContext;
+import com.patchcraft.runtime.orchestrator.entity.AuditLogEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
+import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.SystemAnalyticsSnapshot;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TenantUsageSnapshot;
 import com.patchcraft.runtime.registry.McpRegistryEntity;
 import com.patchcraft.runtime.registry.McpRegistryService;
 import com.patchcraft.runtime.sandbox.SandboxPoolMetrics;
 import com.patchcraft.runtime.sandbox.WarmSandboxPool;
+import org.springframework.data.domain.Page;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
@@ -22,17 +26,20 @@ public class RegistryAndMetricsController {
     private final WarmSandboxPool sandboxPool;
     private final WebhookOutboxService outboxService;
     private final TaskOrchestrationService orchestrationService;
+    private final AuditLogService auditLogService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
             WarmSandboxPool sandboxPool,
             WebhookOutboxService outboxService,
-            TaskOrchestrationService orchestrationService
+            TaskOrchestrationService orchestrationService,
+            AuditLogService auditLogService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
         this.outboxService = outboxService;
         this.orchestrationService = orchestrationService;
+        this.auditLogService = auditLogService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -43,7 +50,15 @@ public class RegistryAndMetricsController {
                 throw new TenantContext.TenantAccessDeniedException("Admin role required to register global MCP manifests");
             }
         });
-        return registryService.registerManifest(manifestJson);
+        McpRegistryEntity saved = registryService.registerManifest(manifestJson);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "MCP_REGISTERED",
+                saved.getServerName() + "@" + saved.getVersion(),
+                Map.of("tool_count", saved.getToolCount(), "sha256", saved.getSha256Checksum())
+        );
+        return saved;
     }
 
     @GetMapping("/api/registry/mcp")
@@ -78,7 +93,15 @@ public class RegistryAndMetricsController {
                 throw new TenantContext.TenantAccessDeniedException("Admin role required to replay dead-letter outbox entries");
             }
         });
-        return outboxService.replayDeadLetter(outboxId);
+        WebhookOutboxEntity replayed = outboxService.replayDeadLetter(outboxId);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "OUTBOX_REPLAYED",
+                String.valueOf(outboxId),
+                Map.of("task_id", replayed.getTaskId(), "status", replayed.getStatus().name())
+        );
+        return replayed;
     }
 
     @GetMapping("/api/system/analytics")
@@ -101,10 +124,33 @@ public class RegistryAndMetricsController {
         int staleTasks = orchestrationService.recoverStaleActiveTasks();
         int expiredApprovals = orchestrationService.expireStaleApprovals();
         int reapedContainers = sandboxPool.reapExpiredAndZombieContainers();
-        return Map.of(
+        Map<String, Object> summary = Map.of(
                 "staleTasksRecovered", staleTasks,
                 "expiredApprovalsCancelled", expiredApprovals,
                 "containersReaped", reapedContainers
         );
+        auditLogService.record("system", TenantContext.currentActor(), "WATCHDOG_SWEEP", "cluster", summary);
+        return summary;
+    }
+
+    @GetMapping("/api/tenants/{tenantId}/usage")
+    public TenantUsageSnapshot tenantUsage(@PathVariable String tenantId) {
+        TenantContext.assertTenantAccess(tenantId);
+        return orchestrationService.getTenantUsage(tenantId);
+    }
+
+    @GetMapping("/api/system/audit")
+    public Page<AuditLogEntity> searchAuditLogs(
+            @RequestParam(required = false) String tenantId,
+            @RequestParam(required = false) String action,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect global audit logs");
+            }
+        });
+        return auditLogService.search(tenantId, action, page, size);
     }
 }

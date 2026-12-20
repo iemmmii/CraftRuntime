@@ -37,6 +37,10 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
 
     long countByStatus(TaskStatus status);
 
+    long countByTenantId(String tenantId);
+
+    long countByTenantIdAndStatus(String tenantId, TaskStatus status);
+
     long countByTenantIdAndStatusIn(String tenantId, Collection<TaskStatus> statuses);
 
     @Query("SELECT COALESCE(SUM(t.tokenUsed), 0) FROM AgentTaskEntity t")
@@ -44,6 +48,12 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
 
     @Query("SELECT COALESCE(SUM(t.costUsd), 0.0) FROM AgentTaskEntity t")
     double sumTotalCostUsd();
+
+    @Query("SELECT COALESCE(SUM(t.tokenUsed), 0) FROM AgentTaskEntity t WHERE t.tenantId = :tenantId")
+    long sumTokensUsedByTenantId(@Param("tenantId") String tenantId);
+
+    @Query("SELECT COALESCE(SUM(t.costUsd), 0.0) FROM AgentTaskEntity t WHERE t.tenantId = :tenantId")
+    double sumCostUsdByTenantId(@Param("tenantId") String tenantId);
 
     /**
      * Atomic row-level token & cost accumulation eliminating read-modify-write lost updates
