@@ -1,6 +1,7 @@
 package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.app.security.TenantContext;
+import com.patchcraft.runtime.gateway.LlmGatewayService;
 import com.patchcraft.runtime.orchestrator.entity.AuditLogEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
@@ -27,19 +28,22 @@ public class RegistryAndMetricsController {
     private final WebhookOutboxService outboxService;
     private final TaskOrchestrationService orchestrationService;
     private final AuditLogService auditLogService;
+    private final LlmGatewayService gatewayService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
             WarmSandboxPool sandboxPool,
             WebhookOutboxService outboxService,
             TaskOrchestrationService orchestrationService,
-            AuditLogService auditLogService
+            AuditLogService auditLogService,
+            LlmGatewayService gatewayService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
         this.outboxService = outboxService;
         this.orchestrationService = orchestrationService;
         this.auditLogService = auditLogService;
+        this.gatewayService = gatewayService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -152,5 +156,15 @@ public class RegistryAndMetricsController {
             }
         });
         return auditLogService.search(tenantId, action, page, size);
+    }
+
+    @GetMapping("/api/system/gateway-health")
+    public LlmGatewayService.GatewayHealthSnapshot gatewayHealth() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect LLM gateway health");
+            }
+        });
+        return gatewayService.getGatewayHealth();
     }
 }

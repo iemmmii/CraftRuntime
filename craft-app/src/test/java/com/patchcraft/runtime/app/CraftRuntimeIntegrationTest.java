@@ -290,6 +290,17 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(jsonPath("$.content[0].action").value("APPROVAL_DECIDED"))
                 .andExpect(jsonPath("$.content[0].actor").value("tech-lead"))
                 .andExpect(jsonPath("$.content[0].requestId").isNotEmpty());
+
+        // 13. Verify custom Actuator HealthIndicator & LLM Gateway Health API
+        mockMvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.components.craftRuntime.details.sandboxPool.maxTotal").isNumber())
+                .andExpect(jsonPath("$.components.craftRuntime.details.llmGateway.circuitBreakerState").value("CLOSED"));
+
+        mockMvc.perform(get("/api/system/gateway-health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.circuitBreakerState").value("CLOSED"))
+                .andExpect(jsonPath("$.primaryModel").value("deepseek-primary"));
     }
 
     @Test

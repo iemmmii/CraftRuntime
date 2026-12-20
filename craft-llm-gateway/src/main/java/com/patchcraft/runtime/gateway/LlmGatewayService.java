@@ -78,6 +78,31 @@ public class LlmGatewayService {
         this.cachedTokenCounter = meterRegistry.counter("craft.llm.tokens.cached");
     }
 
+    public record GatewayHealthSnapshot(
+            String circuitBreakerState,
+            float failureRatePct,
+            int bufferedCalls,
+            long totalRequests,
+            long totalFallbacks,
+            boolean fallbackConfigured,
+            String primaryModel,
+            String fastModel
+    ) {}
+
+    public GatewayHealthSnapshot getGatewayHealth() {
+        CircuitBreaker.Metrics cbMetrics = primaryCircuitBreaker.getMetrics();
+        return new GatewayHealthSnapshot(
+                primaryCircuitBreaker.getState().name(),
+                cbMetrics.getFailureRate(),
+                cbMetrics.getNumberOfBufferedCalls(),
+                Math.round(requestCounter.count()),
+                Math.round(fallbackCounter.count()),
+                props.getFallbackBaseUrl() != null && !props.getFallbackBaseUrl().isBlank(),
+                props.getPrimaryModel(),
+                props.getFastModel()
+        );
+    }
+
     public ProxyResult proxyChatCompletion(
             String taskId,
             String tenantId,
