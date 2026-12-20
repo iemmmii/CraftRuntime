@@ -1,5 +1,6 @@
 package com.patchcraft.runtime.app.web;
 
+import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.gateway.LlmGatewayService;
 import com.patchcraft.runtime.orchestrator.entity.AuditLogEntity;
@@ -29,6 +30,7 @@ public class RegistryAndMetricsController {
     private final TaskOrchestrationService orchestrationService;
     private final AuditLogService auditLogService;
     private final LlmGatewayService gatewayService;
+    private final DrainStateManager drainStateManager;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -36,7 +38,8 @@ public class RegistryAndMetricsController {
             WebhookOutboxService outboxService,
             TaskOrchestrationService orchestrationService,
             AuditLogService auditLogService,
-            LlmGatewayService gatewayService
+            LlmGatewayService gatewayService,
+            DrainStateManager drainStateManager
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -44,6 +47,7 @@ public class RegistryAndMetricsController {
         this.orchestrationService = orchestrationService;
         this.auditLogService = auditLogService;
         this.gatewayService = gatewayService;
+        this.drainStateManager = drainStateManager;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -166,5 +170,21 @@ public class RegistryAndMetricsController {
             }
         });
         return gatewayService.getGatewayHealth();
+    }
+
+    @PostMapping("/api/system/drain")
+    public Map<String, Object> setDrainMode(@RequestParam(defaultValue = "true") boolean enabled) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to toggle drain mode");
+            }
+        });
+        drainStateManager.setDraining(enabled);
+        Map<String, Object> res = Map.of(
+                "draining", drainStateManager.isDraining(),
+                "activeSandboxes", sandboxPool.metrics().activeLeaseCount()
+        );
+        auditLogService.record("system", TenantContext.currentActor(), "DRAIN_STATE_CHANGED", "node", res);
+        return res;
     }
 }

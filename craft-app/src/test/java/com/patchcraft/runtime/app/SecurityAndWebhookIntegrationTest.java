@@ -1,6 +1,7 @@
 package com.patchcraft.runtime.app;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.JwtTokenService;
 import com.patchcraft.runtime.app.security.TenantAuthFilter;
 import com.patchcraft.runtime.app.web.GitHubWebhookController;
@@ -40,11 +41,13 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired ObjectMapper objectMapper;
     @Autowired JwtTokenService jwtTokenService;
     @Autowired TenantAuthFilter tenantAuthFilter;
+    @Autowired DrainStateManager drainStateManager;
     @Autowired TaskOrchestrationService orchestrationService;
 
     @AfterEach
     void tearDown() {
         tenantAuthFilter.setSecurityEnabled(false);
+        drainStateManager.setDraining(false);
         orchestrationService.setClock(Clock.systemUTC());
     }
 
@@ -234,5 +237,119 @@ class SecurityAndWebhookIntegrationTest {
 
         assertThat(expired).isGreaterThanOrEqualTo(1);
         assertThat(orchestrationService.getTask(task.getTaskId()).getStatus()).isEqualTo(TaskStatus.CANCELLED);
+    }
+
+    @Test
+    void authTokenEndpointMintsWorkingScopedJwtAndLogsAuditEvent() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+
+        String reqBody = """
+                {"tenantId": "tenant-minted", "subject": "svc-ci", "roles": ["user"], "ttlSeconds": 999999}
+                """;
+
+        // 1. Missing or invalid X-Craft-Internal-Token -> 401
+        mockMvc.perform(post("/api/auth/token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reqBody))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post("/api/auth/token")
+                        .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "bad-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reqBody))
+                .andExpect(status().isUnauthorized());
+
+        // 2. Valid X-Craft-Internal-Token -> 200 with TTL capped to 86400s and normalized uppercase role
+        MvcResult issued = mockMvc.perform(post("/api/auth/token")
+                        .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "craft-internal-dev-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reqBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.token_type").value("Bearer"))
+                .andExpect(jsonPath("$.tenant_id").value("tenant-minted"))
+                .andExpect(jsonPath("$.expires_in_seconds").value(86400))
+                .andExpect(jsonPath("$.roles[0]").value("USER"))
+                .andReturn();
+
+        String mintedJwt = objectMapper.readTree(issued.getResponse().getContentAsString()).get("token").asText();
+
+        // 3. Minted JWT authenticates against /v1/models and own tenant usage, while blocked on other tenant (403)
+        mockMvc.perform(get("/v1/models")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mintedJwt))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/tenants/tenant-minted/usage")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mintedJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenantId").value("tenant-minted"));
+
+        mockMvc.perform(get("/api/tenants/tenant-other/usage")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mintedJwt))
+                .andExpect(status().isForbidden());
+
+        // 4. Verify TOKEN_ISSUED audit entry is recorded
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        mockMvc.perform(get("/api/system/audit")
+                        .param("action", "TOKEN_ISSUED")
+                        .param("tenantId", "tenant-minted")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+    }
+
+    @Test
+    void drainModeRequiresAdminMarksHealthOutOfServiceAndRejectsNewIngressWith503() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String userToken = jwtTokenService.issueToken("tenant-drain", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+
+        // 1. Non-admin cannot toggle drain -> 403
+        mockMvc.perform(post("/api/system/drain")
+                        .param("enabled", "true")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isForbidden());
+
+        try {
+            // 2. Admin enables drain -> 200
+            mockMvc.perform(post("/api/system/drain")
+                            .param("enabled", "true")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.draining").value(true));
+
+            // 3. Actuator readiness/health transitions to 503 OUT_OF_SERVICE
+            mockMvc.perform(get("/actuator/health"))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.status").value("OUT_OF_SERVICE"));
+
+            // 4. New task submissions & GitHub webhooks fail fast with 503 so load balancers retry healthy replicas
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-drain", "problemStatement": "Should reject while draining"}
+                                    """))
+                    .andExpect(status().isServiceUnavailable());
+
+            String ghPayload = "{\"action\":\"labeled\"}";
+            String ghSig = "sha256=" + GitHubWebhookController.computeHmacSha256Hex(ghPayload, "craft-dev-webhook-secret");
+            mockMvc.perform(post("/api/webhooks/github")
+                            .header("X-GitHub-Event", "issues")
+                            .header("X-Hub-Signature-256", ghSig)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(ghPayload))
+                    .andExpect(status().isServiceUnavailable());
+        } finally {
+            // 5. Disable drain -> health returns 200 UP
+            mockMvc.perform(post("/api/system/drain")
+                            .param("enabled", "false")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.draining").value(false));
+        }
+
+        mockMvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"));
     }
 }

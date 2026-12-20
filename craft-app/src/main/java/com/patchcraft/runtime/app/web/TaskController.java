@@ -1,5 +1,6 @@
 package com.patchcraft.runtime.app.web;
 
+import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.contract.PolicyConfig;
 import com.patchcraft.runtime.common.contract.TaskStatus;
@@ -17,6 +18,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
@@ -29,17 +31,20 @@ public class TaskController {
     private final TaskBudgetTracker budgetTracker;
     private final WebhookOutboxService outboxService;
     private final AuditLogService auditLogService;
+    private final DrainStateManager drainStateManager;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
             TaskBudgetTracker budgetTracker,
             WebhookOutboxService outboxService,
-            AuditLogService auditLogService
+            AuditLogService auditLogService,
+            DrainStateManager drainStateManager
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
         this.outboxService = outboxService;
         this.auditLogService = auditLogService;
+        this.drainStateManager = drainStateManager;
     }
 
     public record SubmitTaskRequest(
@@ -64,6 +69,9 @@ public class TaskController {
             @Valid @RequestBody SubmitTaskRequest req
     ) {
         TenantContext.assertTenantAccess(req.tenantId());
+        if (drainStateManager.isDraining()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "CraftRuntime node is draining for rolling upgrade");
+        }
         AgentTaskEntity task = orchestrationService.submitTask(
                 req.tenantId(),
                 req.repoUrl(),
@@ -148,6 +156,9 @@ public class TaskController {
     @ResponseStatus(HttpStatus.CREATED)
     public AgentTaskEntity forkFromCheckpoint(@PathVariable String taskId, @Valid @RequestBody ForkTaskRequest req) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        if (drainStateManager.isDraining()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "CraftRuntime node is draining for rolling upgrade");
+        }
         AgentTaskEntity forked = orchestrationService.forkFromCheckpoint(
                 taskId, req.checkpointId(), req.overrideInstruction());
         budgetTracker.setBudget(forked.getTaskId(), forked.getTokenBudget());

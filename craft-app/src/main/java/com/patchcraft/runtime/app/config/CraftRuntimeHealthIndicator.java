@@ -21,15 +21,18 @@ public class CraftRuntimeHealthIndicator implements HealthIndicator {
     private final WarmSandboxPool sandboxPool;
     private final LlmGatewayService gatewayService;
     private final WebhookOutboxRepository outboxRepo;
+    private final DrainStateManager drainStateManager;
 
     public CraftRuntimeHealthIndicator(
             WarmSandboxPool sandboxPool,
             LlmGatewayService gatewayService,
-            WebhookOutboxRepository outboxRepo
+            WebhookOutboxRepository outboxRepo,
+            DrainStateManager drainStateManager
     ) {
         this.sandboxPool = sandboxPool;
         this.gatewayService = gatewayService;
         this.outboxRepo = outboxRepo;
+        this.drainStateManager = drainStateManager;
     }
 
     @Override
@@ -37,6 +40,7 @@ public class CraftRuntimeHealthIndicator implements HealthIndicator {
         SandboxPoolMetrics pool = sandboxPool.metrics();
         LlmGatewayService.GatewayHealthSnapshot gw = gatewayService.getGatewayHealth();
         long deadLetters = outboxRepo.countByStatus(WebhookOutboxStatus.DEAD_LETTER);
+        boolean draining = drainStateManager.isDraining();
 
         double utilizationPct = pool.maxTotal() > 0
                 ? Math.round((pool.activeLeaseCount() * 1000.0) / pool.maxTotal()) / 10.0
@@ -55,8 +59,11 @@ public class CraftRuntimeHealthIndicator implements HealthIndicator {
         gwDetails.put("fallbackConfigured", gw.fallbackConfigured());
 
         boolean degraded = "OPEN".equals(gw.circuitBreakerState()) && !gw.fallbackConfigured();
-        Health.Builder builder = degraded ? Health.status("DEGRADED") : Health.up();
+        Health.Builder builder = draining
+                ? Health.outOfService()
+                : (degraded ? Health.status("DEGRADED") : Health.up());
         return builder
+                .withDetail("draining", draining)
                 .withDetail("sandboxPool", poolDetails)
                 .withDetail("llmGateway", gwDetails)
                 .withDetail("outboxDeadLetters", deadLetters)

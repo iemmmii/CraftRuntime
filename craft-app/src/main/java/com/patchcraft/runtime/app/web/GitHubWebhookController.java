@@ -2,6 +2,7 @@ package com.patchcraft.runtime.app.web;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
@@ -26,6 +27,7 @@ import java.util.Map;
 public class GitHubWebhookController {
     private final TaskOrchestrationService orchestrationService;
     private final TaskBudgetTracker budgetTracker;
+    private final DrainStateManager drainStateManager;
     private final ObjectMapper objectMapper;
     private final String webhookSecret;
     private final String triggerLabel;
@@ -33,12 +35,14 @@ public class GitHubWebhookController {
     public GitHubWebhookController(
             TaskOrchestrationService orchestrationService,
             TaskBudgetTracker budgetTracker,
+            DrainStateManager drainStateManager,
             ObjectMapper objectMapper,
             @Value("${craft.webhook.github-secret:craft-dev-webhook-secret}") String webhookSecret,
             @Value("${craft.webhook.trigger-label:patchcraft-fix}") String triggerLabel
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
+        this.drainStateManager = drainStateManager;
         this.objectMapper = objectMapper;
         this.webhookSecret = webhookSecret;
         this.triggerLabel = triggerLabel;
@@ -54,6 +58,11 @@ public class GitHubWebhookController {
         if (!verifyHmacSha256(rawBody, signatureHeader, webhookSecret)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("error", "INVALID_SIGNATURE", "message", "Invalid X-Hub-Signature-256"));
+        }
+
+        if (drainStateManager.isDraining()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", "NODE_DRAINING", "message", "CraftRuntime node is draining; retry against healthy replica"));
         }
 
         if (!"issues".equalsIgnoreCase(eventType)) {
