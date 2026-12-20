@@ -11,22 +11,32 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
- * Enforces Bearer JWT authentication on protected `/api/**` routes when `craft.security.enabled=true`,
- * populating ThreadLocal TenantContext cleanly per request.
+ * Enforces:
+ * 1. Bearer JWT authentication on protected `/api/**` routes when `craft.security.enabled=true`
+ *    (populating ThreadLocal TenantContext cleanly per request).
+ * 2. Constant-time `X-Craft-Internal-Token` authentication on `/internal/**` worker routes
+ *    when `craft.security.enabled=true`.
  */
 @Component
 public class TenantAuthFilter extends OncePerRequestFilter {
+    public static final String INTERNAL_TOKEN_HEADER = "X-Craft-Internal-Token";
+
     private final JwtTokenService jwtTokenService;
+    private final String internalToken;
     private volatile boolean securityEnabled;
 
     public TenantAuthFilter(
             JwtTokenService jwtTokenService,
-            @Value("${craft.security.enabled:false}") boolean securityEnabled
+            @Value("${craft.security.enabled:false}") boolean securityEnabled,
+            @Value("${craft.security.internal-token:craft-internal-dev-token}") String internalToken
     ) {
         this.jwtTokenService = jwtTokenService;
         this.securityEnabled = securityEnabled;
+        this.internalToken = internalToken;
     }
 
     public void setSecurityEnabled(boolean securityEnabled) {
@@ -40,6 +50,20 @@ public class TenantAuthFilter extends OncePerRequestFilter {
             FilterChain filterChain
     ) throws ServletException, IOException {
         String path = request.getRequestURI();
+
+        if (securityEnabled && path.startsWith("/internal/")) {
+            String supplied = request.getHeader(INTERNAL_TOKEN_HEADER);
+            if (supplied == null || !MessageDigest.isEqual(
+                    internalToken.getBytes(StandardCharsets.UTF_8),
+                    supplied.getBytes(StandardCharsets.UTF_8)
+            )) {
+                writeUnauthorized(response, "Missing or invalid X-Craft-Internal-Token");
+                return;
+            }
+            filterChain.doFilter(request, response);
+            return;
+        }
+
         boolean requiresJwt = securityEnabled
                 && path.startsWith("/api/")
                 && !path.startsWith("/api/webhooks/")

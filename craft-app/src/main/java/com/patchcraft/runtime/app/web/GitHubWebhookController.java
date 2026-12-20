@@ -79,8 +79,8 @@ public class GitHubWebhookController {
                 repoUrl,
                 problemStatement,
                 120_000L,
-                "http://localhost:8080/v1",
-                "deepseek/deepseek-chat",
+                null,
+                null,
                 null,
                 commentsUrl
         );

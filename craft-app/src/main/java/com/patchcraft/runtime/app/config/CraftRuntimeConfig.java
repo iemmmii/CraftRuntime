@@ -104,7 +104,17 @@ public class CraftRuntimeConfig {
     }
 
     @Bean
-    public TenantTokenBucketLimiter tenantTokenBucketLimiter(LlmGatewayProperties props) {
+    @ConditionalOnProperty(name = "craft.dispatch.mode", havingValue = "redis")
+    public TenantRateLimiter redisTenantRateLimiter(
+            StringRedisTemplate redisTemplate,
+            LlmGatewayProperties props
+    ) {
+        return new RedisLuaTenantRateLimiter(redisTemplate, props.getTenantRequestsPerMinute());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(TenantRateLimiter.class)
+    public TenantRateLimiter tenantTokenBucketLimiter(LlmGatewayProperties props) {
         return new TenantTokenBucketLimiter(props.getTenantRequestsPerMinute());
     }
 
@@ -123,7 +133,7 @@ public class CraftRuntimeConfig {
     public LlmGatewayService llmGatewayService(
             LlmGatewayProperties props,
             RoleBasedModelRouter router,
-            TenantTokenBucketLimiter limiter,
+            TenantRateLimiter limiter,
             TaskBudgetTracker tracker,
             UpstreamLlmClient client,
             MeterRegistry meterRegistry

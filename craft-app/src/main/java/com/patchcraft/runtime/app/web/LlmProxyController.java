@@ -35,14 +35,15 @@ public class LlmProxyController {
 
         if (taskId != null && !taskId.isBlank()) {
             long totalTokens = result.promptTokens() + result.completionTokens();
-            if (totalTokens > 0) {
-                orchestrationService.recordTokenUsage(taskId, totalTokens, 0.0);
+            if (totalTokens > 0 || result.estimatedCostUsd() > 0.0) {
+                orchestrationService.recordTokenUsage(taskId, totalTokens, result.estimatedCostUsd());
             }
         }
 
         return ResponseEntity.ok()
                 .header("X-Craft-Routed-Model", result.resolvedModel())
                 .header("X-Craft-Used-Fallback", String.valueOf(result.usedFallback()))
+                .header("X-Craft-Estimated-Cost-Usd", String.format("%.6f", result.estimatedCostUsd()))
                 .body(result.responseBody());
     }
 }

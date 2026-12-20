@@ -57,6 +57,8 @@ services:
       JAEGER_HOST: jaeger
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_API_BASE: ${DEEPSEEK_API_BASE:-https://api.deepseek.com}
+      CRAFT_LLM_GATEWAY_PUBLIC_BASE_URL: http://craft-runtime:8080/v1
+      CRAFT_SECURITY_INTERNAL_TOKEN: ${CRAFT_SECURITY_INTERNAL_TOKEN:-craft-internal-dev-token}
       CRAFT_SANDBOX_USE_DOCKER_CLI: "false"
     depends_on:
       mysql:
@@ -74,6 +76,7 @@ services:
     environment:
       PATCHCRAFT_REDIS_URL: redis://redis:6379/0
       PATCHCRAFT_CONTROL_PLANE_URL: http://craft-runtime:8080
+      PATCHCRAFT_INTERNAL_TOKEN: ${CRAFT_SECURITY_INTERNAL_TOKEN:-craft-internal-dev-token}
       PATCHCRAFT_CONSUMER_NAME: patchcraft-worker-1
     depends_on:
       redis:

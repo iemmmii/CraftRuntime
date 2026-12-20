@@ -115,6 +115,16 @@ class SecurityAndWebhookIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.tenantId").value("tenant-A"));
+
+        // 6. Internal worker endpoints require valid X-Craft-Internal-Token when security is enabled
+        mockMvc.perform(get("/internal/tasks/{taskId}/checkpoints", taskId))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/internal/tasks/{taskId}/checkpoints", taskId)
+                        .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "wrong-secret"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/internal/tasks/{taskId}/checkpoints", taskId)
+                        .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "craft-internal-dev-token"))
+                .andExpect(status().isOk());
     }
 
     @Test

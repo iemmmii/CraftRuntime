@@ -270,7 +270,8 @@ class CraftRuntimeIntegrationTest {
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(header().string("X-Craft-Routed-Model", "deepseek-fast"))
-                .andExpect(header().string("X-Craft-Used-Fallback", "false"));
+                .andExpect(header().string("X-Craft-Used-Fallback", "false"))
+                .andExpect(header().exists("X-Craft-Estimated-Cost-Usd"));
 
         // 2. Primary outage triggers Resilience4j fallback seamlessly (uses +700 -> total 1400 > 1000)
         FAIL_PRIMARY_UPSTREAM.set(true);

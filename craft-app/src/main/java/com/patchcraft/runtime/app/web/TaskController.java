@@ -58,7 +58,7 @@ public class TaskController {
                 req.repoUrl(),
                 req.problemStatement(),
                 req.tokenBudget(),
-                "http://localhost:8080/v1",
+                null,
                 req.primaryModel(),
                 req.policy(),
                 req.callbackUrl()

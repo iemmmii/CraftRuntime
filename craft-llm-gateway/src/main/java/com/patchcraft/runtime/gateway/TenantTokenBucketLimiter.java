@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Thread-safe per-tenant Token Bucket rate limiter enforcing tenant RPM quotas.
  */
-public class TenantTokenBucketLimiter {
+public class TenantTokenBucketLimiter implements TenantRateLimiter {
     private final double capacity;
     private final double refillPerSecond;
     private final Clock clock;

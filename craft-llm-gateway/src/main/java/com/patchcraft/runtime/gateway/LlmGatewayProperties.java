@@ -11,6 +11,9 @@ public class LlmGatewayProperties {
     private String fastModel = "deepseek-chat";
     private int tenantRequestsPerMinute = 60;
     private long defaultTaskTokenBudget = 120_000L;
+    private double uncachedPromptCostPerMillion = 0.27;
+    private double cachedPromptCostPerMillion = 0.07;
+    private double completionCostPerMillion = 1.10;
 
     public String getUpstreamBaseUrl() { return upstreamBaseUrl; }
     public void setUpstreamBaseUrl(String upstreamBaseUrl) { this.upstreamBaseUrl = upstreamBaseUrl; }
@@ -26,4 +29,10 @@ public class LlmGatewayProperties {
     public void setTenantRequestsPerMinute(int tenantRequestsPerMinute) { this.tenantRequestsPerMinute = tenantRequestsPerMinute; }
     public long getDefaultTaskTokenBudget() { return defaultTaskTokenBudget; }
     public void setDefaultTaskTokenBudget(long defaultTaskTokenBudget) { this.defaultTaskTokenBudget = defaultTaskTokenBudget; }
+    public double getUncachedPromptCostPerMillion() { return uncachedPromptCostPerMillion; }
+    public void setUncachedPromptCostPerMillion(double uncachedPromptCostPerMillion) { this.uncachedPromptCostPerMillion = uncachedPromptCostPerMillion; }
+    public double getCachedPromptCostPerMillion() { return cachedPromptCostPerMillion; }
+    public void setCachedPromptCostPerMillion(double cachedPromptCostPerMillion) { this.cachedPromptCostPerMillion = cachedPromptCostPerMillion; }
+    public double getCompletionCostPerMillion() { return completionCostPerMillion; }
+    public void setCompletionCostPerMillion(double completionCostPerMillion) { this.completionCostPerMillion = completionCostPerMillion; }
 }

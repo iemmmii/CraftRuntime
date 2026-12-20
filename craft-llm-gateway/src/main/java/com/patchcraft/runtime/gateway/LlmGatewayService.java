@@ -30,7 +30,7 @@ public class LlmGatewayService {
 
     private final LlmGatewayProperties props;
     private final RoleBasedModelRouter router;
-    private final TenantTokenBucketLimiter rateLimiter;
+    private final TenantRateLimiter rateLimiter;
     private final TaskBudgetTracker budgetTracker;
     private final UpstreamLlmClient upstreamClient;
     private final CircuitBreaker primaryCircuitBreaker;
@@ -44,7 +44,7 @@ public class LlmGatewayService {
     public LlmGatewayService(
             LlmGatewayProperties props,
             RoleBasedModelRouter router,
-            TenantTokenBucketLimiter rateLimiter,
+            TenantRateLimiter rateLimiter,
             TaskBudgetTracker budgetTracker,
             UpstreamLlmClient upstreamClient,
             MeterRegistry meterRegistry
@@ -132,7 +132,25 @@ public class LlmGatewayService {
             budgetTracker.recordUsage(taskId, promptTokens, completionTokens, cachedTokens);
         }
 
-        return new ProxyResult(response, resolvedModel, usedFallback, promptTokens, completionTokens, cachedTokens);
+        double estimatedCostUsd = estimateCostUsd(promptTokens, completionTokens, cachedTokens);
+        return new ProxyResult(
+                response,
+                resolvedModel,
+                usedFallback,
+                promptTokens,
+                completionTokens,
+                cachedTokens,
+                estimatedCostUsd
+        );
+    }
+
+    public double estimateCostUsd(long promptTokens, long completionTokens, long cachedTokens) {
+        long safeCached = Math.min(Math.max(0L, cachedTokens), Math.max(0L, promptTokens));
+        long uncachedPrompt = Math.max(0L, promptTokens - safeCached);
+        double cost = (uncachedPrompt / 1_000_000.0) * props.getUncachedPromptCostPerMillion()
+                + (safeCached / 1_000_000.0) * props.getCachedPromptCostPerMillion()
+                + (Math.max(0L, completionTokens) / 1_000_000.0) * props.getCompletionCostPerMillion();
+        return Math.round(cost * 1_000_000.0) / 1_000_000.0;
     }
 
     public CircuitBreaker.State getPrimaryCircuitState() {
@@ -167,6 +185,7 @@ public class LlmGatewayService {
             boolean usedFallback,
             long promptTokens,
             long completionTokens,
-            long cachedTokens
+            long cachedTokens,
+            double estimatedCostUsd
     ) {}
 }
