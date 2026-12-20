@@ -10,12 +10,17 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Validates, hashes (SHA-256), and versions MCP server manifests distributed to PatchCraft workers.
  */
 @Service
 public class McpRegistryService {
+    public static final int MAX_MANIFEST_BYTES = 256 * 1024;
+    public static final int MAX_TOOLS_PER_MANIFEST = 128;
+    private static final Pattern SAFE_IDENT = Pattern.compile("^[a-zA-Z0-9._-]{1,64}$");
+
     private final McpRegistryRepository repository;
     private final ObjectMapper objectMapper;
 
@@ -26,6 +31,12 @@ public class McpRegistryService {
 
     @Transactional
     public McpRegistryEntity registerManifest(String manifestJson) {
+        if (manifestJson == null || manifestJson.isBlank()) {
+            throw new IllegalArgumentException("Manifest payload must not be empty.");
+        }
+        if (manifestJson.getBytes(StandardCharsets.UTF_8).length > MAX_MANIFEST_BYTES) {
+            throw new IllegalArgumentException("Manifest exceeds maximum allowed size of " + MAX_MANIFEST_BYTES + " bytes.");
+        }
         try {
             JsonNode root = objectMapper.readTree(manifestJson);
             String serverName = root.path("server_name").asText("").trim();
@@ -35,8 +46,14 @@ public class McpRegistryService {
             if (serverName.isEmpty() || version.isEmpty()) {
                 throw new IllegalArgumentException("Manifest must specify non-empty 'server_name' and 'version'.");
             }
+            if (!SAFE_IDENT.matcher(serverName).matches() || !SAFE_IDENT.matcher(version).matches()) {
+                throw new IllegalArgumentException("'server_name' and 'version' must match ^[a-zA-Z0-9._-]{1,64}$.");
+            }
             if (!tools.isArray() || tools.isEmpty()) {
                 throw new IllegalArgumentException("Manifest must declare a non-empty 'tools' array.");
+            }
+            if (tools.size() > MAX_TOOLS_PER_MANIFEST) {
+                throw new IllegalArgumentException("Manifest declares too many tools (max " + MAX_TOOLS_PER_MANIFEST + ").");
             }
             for (JsonNode tool : tools) {
                 if (tool.path("name").asText("").isBlank()) {

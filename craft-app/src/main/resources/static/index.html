@@ -117,6 +117,15 @@
     let activeStream = null;
     let selectedTaskId = null;
 
+    function esc(v) {
+      return String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
     async function refreshAll() {
       const qVal = (document.getElementById('taskQuery')?.value || '').trim();
       const statusVal = document.getElementById('taskStatusFilter')?.value || '';
@@ -143,33 +152,33 @@
 
       document.getElementById('taskList').innerHTML = tasks.map(t => {
         const pct = Math.min(100, Math.round((t.tokenUsed / Math.max(1, t.tokenBudget)) * 100));
-        return `<div style="padding:8px 0; border-bottom:1px solid var(--border); cursor:pointer;" onclick="selectTask('${t.taskId}')">` +
-          `<div><strong>${t.taskId}</strong> <span class="pill ${t.status}">${t.status}</span></div>` +
-          `<div style="font-size:12px; color:var(--muted);">Tokens: ${t.tokenUsed.toLocaleString()} / ${t.tokenBudget.toLocaleString()} (${pct}%) | Sandbox: ${t.containerId || '-'}</div>` +
+        return `<div style="padding:8px 0; border-bottom:1px solid var(--border); cursor:pointer;" onclick="selectTask('${esc(t.taskId)}')">` +
+          `<div><strong>${esc(t.taskId)}</strong> <span class="pill ${esc(t.status)}">${esc(t.status)}</span></div>` +
+          `<div style="font-size:12px; color:var(--muted);">Tokens: ${t.tokenUsed.toLocaleString()} / ${t.tokenBudget.toLocaleString()} (${pct}%) | Sandbox: ${esc(t.containerId || '-')}</div>` +
           `<div class="progress-wrap"><div class="progress-fill" style="width:${pct}%"></div></div></div>`;
       }).join('') || 'No tasks yet.';
 
       document.getElementById('approvals').innerHTML = approvals.map(a =>
         `<div style="padding:10px; border:1px solid var(--warn); border-radius:6px; margin-bottom:8px; background:#090f1d;">` +
-        `<div><strong>${a.toolName}</strong> <span style="color:var(--muted); font-size:12px;">(${a.taskId})</span></div>` +
-        `<div style="font-size:12px; color:var(--warn); margin:4px 0;">${a.riskReason}</div>` +
+        `<div><strong>${esc(a.toolName)}</strong> <span style="color:var(--muted); font-size:12px;">(${esc(a.taskId)})</span></div>` +
+        `<div style="font-size:12px; color:var(--warn); margin:4px 0;">${esc(a.riskReason)}</div>` +
         `<label>Command (editable before approval)</label>` +
-        `<input id="cmd_${a.approvalId}" value="${a.commandPreview.replace(/"/g, '&quot;')}" />` +
-        `<button class="approve" onclick="decide('${a.approvalId}', true)">Approve & Resume</button>` +
-        `<button class="reject" onclick="decide('${a.approvalId}', false)">Reject</button></div>`
+        `<input id="cmd_${esc(a.approvalId)}" value="${esc(a.commandPreview)}" />` +
+        `<button class="approve" onclick="decide('${esc(a.approvalId)}', true)">Approve & Resume</button>` +
+        `<button class="reject" onclick="decide('${esc(a.approvalId)}', false)">Reject</button></div>`
       ).join('') || 'No pending approvals.';
 
       document.getElementById('mcpList').innerHTML = mcps.map(m =>
         `<div style="padding:6px 0; border-bottom:1px solid var(--border);">` +
-        `<strong>${m.serverName}@${m.version}</strong> (${m.toolCount} tools) ` +
-        `<div style="font-family:monospace; font-size:11px; color:var(--muted);">sha256: ${m.sha256Checksum.slice(0, 16)}...</div></div>`
+        `<strong>${esc(m.serverName)}@${esc(m.version)}</strong> (${Number(m.toolCount) || 0} tools) ` +
+        `<div style="font-family:monospace; font-size:11px; color:var(--muted);">sha256: ${esc(String(m.sha256Checksum || '').slice(0, 16))}...</div></div>`
       ).join('') || 'No MCP manifests registered.';
 
       document.getElementById('outboxList').innerHTML = outbox.map(o =>
         `<div style="padding:6px 0; border-bottom:1px solid var(--border);">` +
-        `<strong>${o.taskId}</strong> <span class="pill ${o.status}">${o.status}</span>` +
-        (o.status === 'DEAD_LETTER' ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="replayOutbox(${o.id})">Replay</button>` : '') +
-        `<div style="font-size:11px; color:var(--muted);">${o.eventType} -> ${o.targetUrl} (retries: ${o.retryCount}/${o.maxRetries})</div></div>`
+        `<strong>${esc(o.taskId)}</strong> <span class="pill ${esc(o.status)}">${esc(o.status)}</span>` +
+        (o.status === 'DEAD_LETTER' ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="replayOutbox(${Number(o.id)})">Replay</button>` : '') +
+        `<div style="font-size:11px; color:var(--muted);">${esc(o.eventType)} -> ${esc(o.targetUrl)} (retries: ${Number(o.retryCount)}/${Number(o.maxRetries)})</div></div>`
       ).join('') || 'No webhook deliveries queued.';
     }
 
@@ -235,8 +244,8 @@
         bar.innerHTML = `<div style="margin-bottom:4px; color:var(--text);"><strong>Checkpoint DAG (${ckpts.length})</strong> — Time-Travel Fork anytime:</div>` +
           ckpts.map(c =>
             `<span style="display:inline-block; margin:3px 6px 3px 0; padding:4px 8px; border:1px solid var(--border); border-radius:6px;">` +
-            `${c.parentCheckpointId ? c.parentCheckpointId + ' -> ' : ''}<strong>${c.checkpointId}</strong> (step ${c.stepCount}, ${c.status}) ` +
-            `<button class="fork" style="margin:0 0 0 6px;" onclick="forkCheckpoint('${taskId}', '${c.checkpointId}')">Fork</button></span>`
+            `${c.parentCheckpointId ? esc(c.parentCheckpointId) + ' -> ' : ''}<strong>${esc(c.checkpointId)}</strong> (step ${Number(c.stepCount) || 0}, ${esc(c.status)}) ` +
+            `<button class="fork" style="margin:0 0 0 6px;" onclick="forkCheckpoint('${esc(taskId)}', '${esc(c.checkpointId)}')">Fork</button></span>`
           ).join('');
       } catch (_) {
         bar.textContent = 'Unable to load checkpoints.';

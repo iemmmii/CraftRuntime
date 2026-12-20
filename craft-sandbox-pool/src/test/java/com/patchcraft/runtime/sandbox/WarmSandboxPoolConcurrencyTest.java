@@ -138,4 +138,25 @@ class WarmSandboxPoolConcurrencyTest {
             assertThat(pool.metrics().totalReaped()).isEqualTo(3);
         }
     }
+
+    @Test
+    void closedPoolRejectsNewBorrowsAndLeavesZeroLeakedContainers() {
+        SandboxPoolProperties props = new SandboxPoolProperties();
+        props.setWarmSize(2);
+        props.setMaxTotal(3);
+        props.setBorrowTimeoutMs(200);
+
+        TrackingAdapter adapter = new TrackingAdapter();
+        WarmSandboxPool pool = new WarmSandboxPool(props, adapter);
+        pool.preWarm();
+        assertThat(adapter.live).hasSize(2);
+
+        pool.close();
+        assertThat(adapter.live).isEmpty();
+        assertThat(pool.reapExpiredAndZombieContainers()).isZero();
+        assertThatThrownBy(() -> pool.borrow("after-close"))
+                .isInstanceOf(SandboxPoolExhaustedException.class)
+                .hasMessageContaining("closed");
+        assertThat(adapter.live).isEmpty();
+    }
 }

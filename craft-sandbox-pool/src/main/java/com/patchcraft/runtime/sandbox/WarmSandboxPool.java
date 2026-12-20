@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
@@ -39,6 +40,7 @@ public class WarmSandboxPool implements AutoCloseable {
     private final Map<String, SandboxLease> activeLeases = new HashMap<>();
     private int creatingCount = 0;
     private int releasingCount = 0;
+    private volatile boolean closed = false;
 
     private final AtomicLong totalCreated = new AtomicLong();
     private final AtomicLong totalDestroyed = new AtomicLong();
@@ -66,12 +68,15 @@ public class WarmSandboxPool implements AutoCloseable {
      * Pre-warms up to `warmSize` idle containers on startup.
      */
     public void preWarm() {
-        if (!props.isEnabled()) {
+        if (!props.isEnabled() || closed) {
             return;
         }
         int toCreate;
         lock.lock();
         try {
+            if (closed) {
+                return;
+            }
             int currentTotal = warmIdle.size() + activeLeases.size() + creatingCount + releasingCount;
             int desiredWarm = Math.min(props.getWarmSize(), props.getMaxTotal());
             toCreate = Math.max(0, Math.min(desiredWarm - warmIdle.size(), props.getMaxTotal() - currentTotal));
@@ -82,9 +87,12 @@ public class WarmSandboxPool implements AutoCloseable {
 
         for (int i = 0; i < toCreate; i++) {
             String cid = null;
+            boolean destroyAfterCreate = false;
             try {
-                cid = adapter.createWarmContainer(props);
-                totalCreated.incrementAndGet();
+                if (!closed) {
+                    cid = adapter.createWarmContainer(props);
+                    totalCreated.incrementAndGet();
+                }
             } catch (Exception e) {
                 log.warn("Pre-warm container creation failed: {}", e.getMessage());
             } finally {
@@ -92,12 +100,19 @@ public class WarmSandboxPool implements AutoCloseable {
                 try {
                     creatingCount--;
                     if (cid != null) {
-                        warmIdle.addLast(cid);
-                        slotAvailable.signal();
+                        if (closed) {
+                            destroyAfterCreate = true;
+                        } else {
+                            warmIdle.addLast(cid);
+                            slotAvailable.signal();
+                        }
                     }
                 } finally {
                     lock.unlock();
                 }
+            }
+            if (destroyAfterCreate) {
+                safeDestroy(cid);
             }
         }
     }
@@ -116,6 +131,9 @@ public class WarmSandboxPool implements AutoCloseable {
 
             lock.lock();
             try {
+                if (closed) {
+                    throw new SandboxPoolExhaustedException("Sandbox pool is closed for task " + taskId);
+                }
                 if (!warmIdle.isEmpty()) {
                     warmCandidate = warmIdle.pollFirst();
                     // Keep slot accounted for while probing container health outside the lock
@@ -146,8 +164,9 @@ public class WarmSandboxPool implements AutoCloseable {
 
             if (warmCandidate != null) {
                 boolean healthy = false;
+                boolean destroyBecauseClosed = false;
                 try {
-                    healthy = adapter.isHealthy(warmCandidate);
+                    healthy = !closed && adapter.isHealthy(warmCandidate);
                     if (!healthy) {
                         safeDestroy(warmCandidate);
                     }
@@ -155,7 +174,7 @@ public class WarmSandboxPool implements AutoCloseable {
                     lock.lock();
                     try {
                         releasingCount--;
-                        if (healthy) {
+                        if (healthy && !closed) {
                             Instant now = clock.instant();
                             SandboxLease lease = new SandboxLease(
                                     warmCandidate,
@@ -169,24 +188,34 @@ public class WarmSandboxPool implements AutoCloseable {
                             scheduleAsyncReplenish();
                             return lease;
                         }
+                        if (healthy && closed) {
+                            destroyBecauseClosed = true;
+                        }
                         slotAvailable.signalAll();
                     } finally {
                         lock.unlock();
                     }
+                }
+                if (destroyBecauseClosed) {
+                    safeDestroy(warmCandidate);
+                    throw new SandboxPoolExhaustedException("Sandbox pool closed during borrow for task " + taskId);
                 }
                 continue;
             }
 
             if (needColdCreate) {
                 String cid = null;
+                boolean destroyBecauseClosed = false;
                 try {
-                    cid = adapter.createWarmContainer(props);
-                    totalCreated.incrementAndGet();
+                    if (!closed) {
+                        cid = adapter.createWarmContainer(props);
+                        totalCreated.incrementAndGet();
+                    }
                 } finally {
                     lock.lock();
                     try {
                         creatingCount--;
-                        if (cid != null) {
+                        if (cid != null && !closed) {
                             Instant now = clock.instant();
                             SandboxLease lease = new SandboxLease(
                                     cid,
@@ -199,11 +228,17 @@ public class WarmSandboxPool implements AutoCloseable {
                             coldStarts.incrementAndGet();
                             return lease;
                         } else {
+                            if (cid != null) {
+                                destroyBecauseClosed = true;
+                            }
                             slotAvailable.signalAll();
                         }
                     } finally {
                         lock.unlock();
                     }
+                }
+                if (destroyBecauseClosed) {
+                    safeDestroy(cid);
                 }
                 throw new SandboxPoolExhaustedException("Failed to allocate sandbox container for task " + taskId);
             }
@@ -235,10 +270,10 @@ public class WarmSandboxPool implements AutoCloseable {
 
         boolean recycled = false;
         try {
-            if (recycle && adapter.isHealthy(containerId) && adapter.resetWorkspace(containerId)) {
+            if (!closed && recycle && adapter.isHealthy(containerId) && adapter.resetWorkspace(containerId)) {
                 lock.lock();
                 try {
-                    if (warmIdle.size() < props.getWarmSize()) {
+                    if (!closed && warmIdle.size() < props.getWarmSize()) {
                         warmIdle.addLast(containerId);
                         recycled = true;
                         releasingCount--;
@@ -279,6 +314,9 @@ public class WarmSandboxPool implements AutoCloseable {
      */
     @Scheduled(fixedDelayString = "${craft.sandbox.reaper-interval-ms:60000}")
     public int reapExpiredAndZombieContainers() {
+        if (closed) {
+            return 0;
+        }
         Instant now = clock.instant();
         List<String> expiredIds = new ArrayList<>();
         Set<String> tracked = new HashSet<>();
@@ -370,8 +408,12 @@ public class WarmSandboxPool implements AutoCloseable {
     }
 
     private void scheduleAsyncReplenish() {
-        if (!replenisher.isShutdown()) {
-            replenisher.submit(this::preWarm);
+        if (!closed && !replenisher.isShutdown()) {
+            try {
+                replenisher.submit(this::preWarm);
+            } catch (RejectedExecutionException ignored) {
+                // Pool is shutting down; skip replenishment safely
+            }
         }
     }
 
@@ -386,6 +428,7 @@ public class WarmSandboxPool implements AutoCloseable {
 
     @Override
     public void close() {
+        closed = true;
         replenisher.shutdownNow();
         List<String> toDestroy = new ArrayList<>();
         lock.lock();
@@ -394,6 +437,7 @@ public class WarmSandboxPool implements AutoCloseable {
             warmIdle.clear();
             toDestroy.addAll(activeLeases.keySet());
             activeLeases.clear();
+            slotAvailable.signalAll();
         } finally {
             lock.unlock();
         }

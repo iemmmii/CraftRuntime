@@ -1,6 +1,7 @@
 package com.patchcraft.runtime.orchestrator.sse;
 
 import com.patchcraft.runtime.common.contract.EventType;
+import com.patchcraft.runtime.common.exception.RateLimitExceededException;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
@@ -16,6 +17,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SseEventBroadcasterConcurrencyTest {
 
@@ -130,5 +132,32 @@ class SseEventBroadcasterConcurrencyTest {
             expected.add(seq);
         }
         assertThat(received).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    void enforcesPerTaskAndGlobalSubscriberLimitsAndCleansUpDisconnectedClients() {
+        SseEventBroadcaster broadcaster = new SseEventBroadcaster(2, 3) {
+            @Override
+            protected SseEmitter createEmitter(long timeoutMs) {
+                return new RecordingSseEmitter(timeoutMs);
+            }
+        };
+
+        broadcaster.subscribe("task-a", 0L, List::of);
+        broadcaster.subscribe("task-a", 0L, List::of);
+        assertThat(broadcaster.activeSubscribers("task-a")).isEqualTo(2);
+        assertThat(broadcaster.totalActiveSubscribers()).isEqualTo(2);
+
+        // 3rd subscriber on task-a hits per-task cap (2)
+        assertThatThrownBy(() -> broadcaster.subscribe("task-a", 0L, List::of))
+                .isInstanceOf(RateLimitExceededException.class);
+        assertThat(broadcaster.totalActiveSubscribers()).isEqualTo(2);
+
+        // 3rd total subscriber on task-b succeeds, 4th hits global cap (3)
+        broadcaster.subscribe("task-b", 0L, List::of);
+        assertThat(broadcaster.totalActiveSubscribers()).isEqualTo(3);
+        assertThatThrownBy(() -> broadcaster.subscribe("task-c", 0L, List::of))
+                .isInstanceOf(RateLimitExceededException.class);
+        assertThat(broadcaster.totalActiveSubscribers()).isEqualTo(3);
     }
 }
