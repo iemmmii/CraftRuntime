@@ -21,6 +21,8 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
 
     List<AgentTaskEntity> findByStatusOrderByCreatedAtAsc(TaskStatus status);
 
+    List<AgentTaskEntity> findByStatusInAndUpdatedAtBefore(Collection<TaskStatus> statuses, Instant cutoff);
+
     @Query("SELECT t FROM AgentTaskEntity t WHERE " +
             "(:tenantId IS NULL OR t.tenantId = :tenantId) AND " +
             "(:status IS NULL OR t.status = :status) AND " +

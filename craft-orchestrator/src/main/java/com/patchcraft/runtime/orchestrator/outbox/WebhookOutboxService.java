@@ -11,7 +11,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -30,11 +33,18 @@ public class WebhookOutboxService {
     private static final Logger log = LoggerFactory.getLogger(WebhookOutboxService.class);
     private static final long BASE_BACKOFF_SECONDS = 5L;
     private static final long MAX_BACKOFF_SECONDS = 300L;
+    private static final long PROCESSING_LEASE_SECONDS = 60L;
+    private static final List<WebhookOutboxStatus> CLAIMABLE_STATUSES = List.of(
+            WebhookOutboxStatus.PENDING,
+            WebhookOutboxStatus.RETRYING,
+            WebhookOutboxStatus.PROCESSING
+    );
 
     private final WebhookOutboxRepository outboxRepo;
     private final WebhookDeliveryClient deliveryClient;
     private final ObjectMapper objectMapper;
     private final WebhookUrlValidator urlValidator;
+    private final TransactionTemplate requiresNewTx;
     private Clock clock = Clock.systemUTC();
 
     public WebhookOutboxService(
@@ -42,7 +52,7 @@ public class WebhookOutboxService {
             WebhookDeliveryClient deliveryClient,
             ObjectMapper objectMapper
     ) {
-        this(outboxRepo, deliveryClient, objectMapper, new WebhookUrlValidator(true));
+        this(outboxRepo, deliveryClient, objectMapper, new WebhookUrlValidator(true), null);
     }
 
     @Autowired
@@ -50,12 +60,20 @@ public class WebhookOutboxService {
             WebhookOutboxRepository outboxRepo,
             WebhookDeliveryClient deliveryClient,
             ObjectMapper objectMapper,
-            WebhookUrlValidator urlValidator
+            WebhookUrlValidator urlValidator,
+            PlatformTransactionManager txManager
     ) {
         this.outboxRepo = outboxRepo;
         this.deliveryClient = deliveryClient;
         this.objectMapper = objectMapper;
         this.urlValidator = urlValidator;
+        if (txManager != null) {
+            TransactionTemplate tpl = new TransactionTemplate(txManager);
+            tpl.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.requiresNewTx = tpl;
+        } else {
+            this.requiresNewTx = null;
+        }
     }
 
     public void validateCallbackUrl(String callbackUrl) {
@@ -109,48 +127,103 @@ public class WebhookOutboxService {
     }
 
     /**
-     * Dispatches due outbox callbacks strictly OUTSIDE a wrapping DB transaction so slow external
-     * webhook endpoints never pin HikariCP database connections. Re-validates URL right before HTTP
-     * delivery to block DNS rebinding SSRF attacks.
+     * Multi-pod safe Transactional Outbox dispatcher:
+     * 1. Atomically CAS-claims each due row into `PROCESSING` with a 60s lease in a short REQUIRES_NEW tx
+     *    so concurrent CraftRuntime replicas never deliver the same webhook twice (and crashed leases auto-expire).
+     * 2. Performs SSRF validation and HTTP delivery strictly OUTSIDE any DB transaction so slow external
+     *    endpoints never pin HikariCP connections.
+     * 3. Persists final state (`DELIVERED` / `RETRYING` / `DEAD_LETTER`) in a short REQUIRES_NEW tx.
      */
     @Scheduled(fixedDelayString = "${craft.outbox.poll-interval-ms:5000}")
     public int dispatchDueBatch() {
         Instant now = clock.instant();
         List<WebhookOutboxEntity> due = outboxRepo.findTop50ByStatusInAndNextRetryAtLessThanEqualOrderByNextRetryAtAsc(
-                List.of(WebhookOutboxStatus.PENDING, WebhookOutboxStatus.RETRYING),
+                CLAIMABLE_STATUSES,
                 now
         );
         int deliveredCount = 0;
         for (WebhookOutboxEntity item : due) {
+            if (!claimRowAtomically(item, now)) {
+                continue; // Another replica already claimed this row
+            }
             String idempotencyKey = item.getTaskId() + ":" + item.getEventType();
             try {
                 urlValidator.validateOrThrow(item.getTargetUrl());
                 deliveryClient.postJson(item.getTargetUrl(), item.getPayloadJson(), idempotencyKey);
-                item.setStatus(WebhookOutboxStatus.DELIVERED);
-                item.setDeliveredAt(now);
-                item.setLastError(null);
-                outboxRepo.save(item);
+                finalizeDeliverySuccess(item, now);
                 deliveredCount++;
             } catch (Exception ex) {
-                int nextAttempt = item.getRetryCount() + 1;
-                item.setRetryCount(nextAttempt);
-                String errMsg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
-                item.setLastError(errMsg.length() > 500 ? errMsg.substring(0, 500) : errMsg);
-
-                if (nextAttempt >= item.getMaxRetries()) {
-                    log.error("Outbox delivery {} exhausted {} retries; moving to DEAD_LETTER", item.getId(), item.getMaxRetries());
-                    item.setStatus(WebhookOutboxStatus.DEAD_LETTER);
-                } else {
-                    long backoffSec = Math.min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (1L << (nextAttempt - 1)));
-                    item.setStatus(WebhookOutboxStatus.RETRYING);
-                    item.setNextRetryAt(now.plusSeconds(backoffSec));
-                    log.warn("Outbox delivery {} failed (attempt {}/{}); retrying in {}s",
-                            item.getId(), nextAttempt, item.getMaxRetries(), backoffSec);
-                }
-                outboxRepo.save(item);
+                finalizeDeliveryFailure(item, now, ex);
             }
         }
         return deliveredCount;
+    }
+
+    private boolean claimRowAtomically(WebhookOutboxEntity item, Instant now) {
+        if (item.getId() == null) {
+            return true; // Transient in-memory unit-test entity without DB-assigned ID
+        }
+        Instant leaseUntil = now.plusSeconds(PROCESSING_LEASE_SECONDS);
+        Integer updated = runInTx(() -> outboxRepo.claimForDelivery(
+                item.getId(),
+                WebhookOutboxStatus.PROCESSING,
+                CLAIMABLE_STATUSES,
+                now,
+                leaseUntil
+        ));
+        return updated != null && updated > 0;
+    }
+
+    private void finalizeDeliverySuccess(WebhookOutboxEntity item, Instant now) {
+        runInTx(() -> {
+            WebhookOutboxEntity target = (item.getId() != null)
+                    ? outboxRepo.findById(item.getId()).orElse(item)
+                    : item;
+            target.setStatus(WebhookOutboxStatus.DELIVERED);
+            target.setDeliveredAt(now);
+            target.setLastError(null);
+            outboxRepo.save(target);
+            item.setStatus(target.getStatus());
+            item.setDeliveredAt(target.getDeliveredAt());
+            item.setLastError(null);
+            return null;
+        });
+    }
+
+    private void finalizeDeliveryFailure(WebhookOutboxEntity item, Instant now, Exception ex) {
+        runInTx(() -> {
+            WebhookOutboxEntity target = (item.getId() != null)
+                    ? outboxRepo.findById(item.getId()).orElse(item)
+                    : item;
+            int nextAttempt = target.getRetryCount() + 1;
+            target.setRetryCount(nextAttempt);
+            String errMsg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+            target.setLastError(errMsg.length() > 500 ? errMsg.substring(0, 500) : errMsg);
+
+            if (nextAttempt >= target.getMaxRetries()) {
+                log.error("Outbox delivery {} exhausted {} retries; moving to DEAD_LETTER", target.getId(), target.getMaxRetries());
+                target.setStatus(WebhookOutboxStatus.DEAD_LETTER);
+            } else {
+                long backoffSec = Math.min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (1L << (nextAttempt - 1)));
+                target.setStatus(WebhookOutboxStatus.RETRYING);
+                target.setNextRetryAt(now.plusSeconds(backoffSec));
+                log.warn("Outbox delivery {} failed (attempt {}/{}); retrying in {}s",
+                        target.getId(), nextAttempt, target.getMaxRetries(), backoffSec);
+            }
+            outboxRepo.save(target);
+            item.setStatus(target.getStatus());
+            item.setRetryCount(target.getRetryCount());
+            item.setLastError(target.getLastError());
+            item.setNextRetryAt(target.getNextRetryAt());
+            return null;
+        });
+    }
+
+    private <T> T runInTx(java.util.function.Supplier<T> work) {
+        if (requiresNewTx != null) {
+            return requiresNewTx.execute(status -> work.get());
+        }
+        return work.get();
     }
 
     @Transactional(readOnly = true)

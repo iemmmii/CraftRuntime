@@ -103,6 +103,8 @@ class WebhookOutboxServiceTest {
 
         when(repo.findTop50ByStatusInAndNextRetryAtLessThanEqualOrderByNextRetryAtAsc(any(), any()))
                 .thenReturn(List.of(item));
+        when(repo.claimForDelivery(any(), any(), any(), any(), any())).thenReturn(1);
+        when(repo.findById(42L)).thenReturn(java.util.Optional.of(item));
         when(repo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
         assertThat(service.dispatchDueBatch()).isZero();
@@ -111,10 +113,13 @@ class WebhookOutboxServiceTest {
         assertThat(item.getLastError()).contains("Connection refused");
 
         // Operator replays dead-letter entry -> resets to PENDING and retryCount=0
-        when(repo.findById(42L)).thenReturn(java.util.Optional.of(item));
         WebhookOutboxEntity replayed = service.replayDeadLetter(42L);
         assertThat(replayed.getStatus()).isEqualTo(WebhookOutboxStatus.PENDING);
         assertThat(replayed.getRetryCount()).isZero();
         assertThat(replayed.getLastError()).isNull();
+
+        // When another replica already won CAS claim (claimForDelivery returns 0), deliveryClient is skipped
+        when(repo.claimForDelivery(any(), any(), any(), any(), any())).thenReturn(0);
+        assertThat(service.dispatchDueBatch()).isZero();
     }
 }

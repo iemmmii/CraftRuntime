@@ -2,9 +2,15 @@ package com.patchcraft.runtime.app;
 
 import com.patchcraft.runtime.common.contract.AgentEvent;
 import com.patchcraft.runtime.common.contract.EventType;
+import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
+import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
+import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
+import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.sandbox.WarmSandboxPool;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -27,6 +33,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class TaskConcurrencyAndIdempotencyTest {
 
     @Autowired TaskOrchestrationService orchestrationService;
+    @Autowired WebhookOutboxService outboxService;
+    @Autowired WebhookOutboxRepository outboxRepo;
+    @Autowired WarmSandboxPool sandboxPool;
     @Autowired MockMvc mockMvc;
 
     @Test
@@ -206,6 +215,122 @@ class TaskConcurrencyAndIdempotencyTest {
             orchestrationService.cancelTask(canonicalTaskId);
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void eightConcurrentReplicasDispatchingSameOutboxBatchDeliverEachWebhookExactlyOnce() throws Exception {
+        java.util.concurrent.CopyOnWriteArrayList<String> receivedKeys = new java.util.concurrent.CopyOnWriteArrayList<>();
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/hook", exchange -> {
+            String key = exchange.getRequestHeaders().getFirst("X-Craft-Idempotency-Key");
+            if (key != null) {
+                receivedKeys.add(key);
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+        String callbackUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/hook";
+
+        int rowCount = 10;
+        List<String> expectedTaskIds = new ArrayList<>();
+        try {
+            Instant now = Instant.now();
+            for (int i = 0; i < rowCount; i++) {
+                String tid = "task_cas_outbox_" + i + "_" + System.nanoTime();
+                expectedTaskIds.add(tid);
+                WebhookOutboxEntity row = new WebhookOutboxEntity();
+                row.setTaskId(tid);
+                row.setEventType("TASK_FINISHED");
+                row.setTargetUrl(callbackUrl);
+                row.setPayloadJson("{\"task_id\":\"" + tid + "\"}");
+                row.setStatus(WebhookOutboxStatus.PENDING);
+                row.setRetryCount(0);
+                row.setMaxRetries(3);
+                row.setCreatedAt(now);
+                row.setNextRetryAt(now.minusSeconds(1));
+                outboxRepo.saveAndFlush(row);
+            }
+
+            int pods = 8;
+            CountDownLatch ready = new CountDownLatch(pods);
+            CountDownLatch go = new CountDownLatch(1);
+            ExecutorService pool = Executors.newFixedThreadPool(pods);
+            List<Future<Integer>> futures = new ArrayList<>();
+            try {
+                for (int p = 0; p < pods; p++) {
+                    futures.add(pool.submit(() -> {
+                        ready.countDown();
+                        go.await(5, TimeUnit.SECONDS);
+                        return outboxService.dispatchDueBatch();
+                    }));
+                }
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+                go.countDown();
+
+                int totalDelivered = 0;
+                for (Future<Integer> f : futures) {
+                    totalDelivered += f.get(15, TimeUnit.SECONDS);
+                }
+                assertThat(totalDelivered).isEqualTo(rowCount);
+            } finally {
+                pool.shutdownNow();
+            }
+
+            // Strictly 10 deliveries across 8 racing replicas -> ZERO duplicate HTTP POSTs!
+            assertThat(receivedKeys).hasSize(rowCount);
+            assertThat(new java.util.HashSet<>(receivedKeys)).hasSize(rowCount);
+            for (String tid : expectedTaskIds) {
+                List<WebhookOutboxEntity> items = outboxRepo.findByTaskIdOrderByCreatedAtAsc(tid);
+                assertThat(items).hasSize(1);
+                assertThat(items.get(0).getStatus()).isEqualTo(WebhookOutboxStatus.DELIVERED);
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void stuckTaskWatchdogFailsSilentRunningTaskReleasesSandboxAndEnqueuesOutbox() {
+        int activeBefore = sandboxPool.metrics().activeLeaseCount();
+        AgentTaskEntity task = orchestrationService.submitTask(
+                "tenant-watchdog",
+                "https://github.com/iemmmii/PatchCraft.git",
+                "Simulate silently OOM-killed worker",
+                50_000L,
+                null,
+                null,
+                null,
+                "http://127.0.0.1:19999/watchdog-cb",
+                null
+        );
+        String taskId = task.getTaskId();
+        assertThat(task.getStatus()).isEqualTo(TaskStatus.RUNNING);
+        assertThat(sandboxPool.metrics().activeLeaseCount()).isEqualTo(activeBefore + 1);
+
+        try {
+            // Advance clock 45 minutes past default 30m stale timeout
+            orchestrationService.setClock(java.time.Clock.fixed(
+                    Instant.now().plus(java.time.Duration.ofMinutes(45)),
+                    java.time.ZoneOffset.UTC
+            ));
+            int reaped = orchestrationService.recoverStaleActiveTasks();
+            assertThat(reaped).isGreaterThanOrEqualTo(1);
+
+            AgentTaskEntity after = orchestrationService.getTask(taskId);
+            assertThat(after.getStatus()).isEqualTo(TaskStatus.FAILED);
+            assertThat(sandboxPool.metrics().activeLeaseCount()).isLessThanOrEqualTo(activeBefore);
+
+            List<WebhookOutboxEntity> outbox = outboxService.listForTask(taskId);
+            assertThat(outbox).hasSize(1);
+            assertThat(outbox.get(0).getEventType()).isEqualTo("TASK_FAILED");
+            assertThat(outbox.get(0).getPayloadJson()).contains("WATCHDOG_STALE_TASK_TIMEOUT");
+            // Clean up synthetic failed outbox row so other tests sharing H2 do not poll unreachable port 19999
+            outboxRepo.deleteAll(outbox);
+        } finally {
+            orchestrationService.setClock(java.time.Clock.systemUTC());
         }
     }
 }

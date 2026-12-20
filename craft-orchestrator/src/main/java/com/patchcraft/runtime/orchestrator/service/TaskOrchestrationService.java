@@ -57,6 +57,11 @@ public class TaskOrchestrationService {
             TaskStatus.WAITING_APPROVAL,
             TaskStatus.RESUMING
     );
+    private static final List<TaskStatus> WATCHDOG_RECOVERABLE_STATUSES = List.of(
+            TaskStatus.ALLOCATING,
+            TaskStatus.RUNNING,
+            TaskStatus.RESUMING
+    );
 
     private final AgentTaskRepository taskRepo;
     private final AgentEventRepository eventRepo;
@@ -75,6 +80,7 @@ public class TaskOrchestrationService {
     private final String defaultPrimaryModel;
     private final String defaultFastModel;
     private volatile int maxActiveTasksPerTenant;
+    private volatile long staleTaskTimeoutMinutes;
     private Clock clock = Clock.systemUTC();
 
     public TaskOrchestrationService(
@@ -93,7 +99,8 @@ public class TaskOrchestrationService {
             @Value("${craft.llm-gateway.public-base-url:http://localhost:8080/v1}") String defaultProxyBaseUrl,
             @Value("${craft.llm-gateway.primary-model:deepseek/deepseek-chat}") String defaultPrimaryModel,
             @Value("${craft.llm-gateway.fast-model:deepseek/deepseek-chat}") String defaultFastModel,
-            @Value("${craft.tenant.max-active-tasks:64}") int maxActiveTasksPerTenant
+            @Value("${craft.tenant.max-active-tasks:64}") int maxActiveTasksPerTenant,
+            @Value("${craft.task.stale-timeout-minutes:30}") long staleTaskTimeoutMinutes
     ) {
         this.taskRepo = taskRepo;
         this.eventRepo = eventRepo;
@@ -115,6 +122,7 @@ public class TaskOrchestrationService {
         this.defaultPrimaryModel = defaultPrimaryModel;
         this.defaultFastModel = defaultFastModel;
         this.maxActiveTasksPerTenant = Math.max(1, maxActiveTasksPerTenant);
+        this.staleTaskTimeoutMinutes = Math.max(1L, staleTaskTimeoutMinutes);
     }
 
     public void setMaxActiveTasksPerTenant(int maxActiveTasksPerTenant) {
@@ -774,6 +782,49 @@ public class TaskOrchestrationService {
                     10
             );
         }
+    }
+
+    /**
+     * Stuck-Task OOM Watchdog: reaps active tasks (`ALLOCATING`, `RUNNING`, `RESUMING`) whose worker
+     * went silent beyond `staleTaskTimeoutMinutes`, destroys their sandbox container (no recycling),
+     * evicts budget tracker cache, and enqueues an atomic `TASK_FAILED` outbox callback.
+     */
+    @Scheduled(fixedDelayString = "${craft.task.watchdog-interval-ms:60000}")
+    public int recoverStaleActiveTasks() {
+        Instant cutoff = clock.instant().minus(Duration.ofMinutes(staleTaskTimeoutMinutes));
+        List<AgentTaskEntity> stale = readOnlyTx.execute(
+                s -> taskRepo.findByStatusInAndUpdatedAtBefore(WATCHDOG_RECOVERABLE_STATUSES, cutoff));
+        if (stale == null || stale.isEmpty()) {
+            return 0;
+        }
+        int recovered = 0;
+        for (AgentTaskEntity candidate : stale) {
+            Boolean didRecover = requiresNewTx.execute(status -> {
+                Optional<AgentTaskEntity> freshOpt = taskRepo.findById(candidate.getTaskId());
+                if (freshOpt.isEmpty()) {
+                    return false;
+                }
+                AgentTaskEntity fresh = freshOpt.get();
+                if (!WATCHDOG_RECOVERABLE_STATUSES.contains(fresh.getStatus())
+                        || !fresh.getUpdatedAt().isBefore(cutoff)) {
+                    return false;
+                }
+                transition(fresh, TaskStatus.FAILED);
+                taskRepo.save(fresh);
+                webhookOutboxService.enqueueWithinTransaction(
+                        fresh,
+                        "TASK_FAILED",
+                        Map.of("reason", "WATCHDOG_STALE_TASK_TIMEOUT", "timeout_minutes", staleTaskTimeoutMinutes)
+                );
+                return true;
+            });
+            if (Boolean.TRUE.equals(didRecover)) {
+                releaseTaskSandbox(candidate, false);
+                eventPublisher.publishEvent(new TaskTerminalEvent(candidate.getTaskId(), TaskStatus.FAILED));
+                recovered++;
+            }
+        }
+        return recovered;
     }
 
     private void transition(AgentTaskEntity task, TaskStatus target) {
