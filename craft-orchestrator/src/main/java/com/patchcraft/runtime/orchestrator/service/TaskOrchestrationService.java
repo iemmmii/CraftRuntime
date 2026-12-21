@@ -12,6 +12,7 @@ import com.patchcraft.runtime.common.exception.CraftRuntimeException;
 import com.patchcraft.runtime.common.exception.RateLimitExceededException;
 import com.patchcraft.runtime.common.exception.TenantSuspendedException;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
+import com.patchcraft.runtime.orchestrator.lock.DistributedLeaseLock;
 import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
@@ -75,6 +76,7 @@ public class TaskOrchestrationService {
     private final SseEventBroadcaster sseBroadcaster;
     private final WebhookOutboxService webhookOutboxService;
     private final TenantPolicyService tenantPolicyService;
+    private final DistributedLeaseLock leaseLock;
     private final ObjectMapper objectMapper;
     private final ApplicationEventPublisher eventPublisher;
     private final TransactionTemplate requiresNewTx;
@@ -97,6 +99,7 @@ public class TaskOrchestrationService {
             SseEventBroadcaster sseBroadcaster,
             WebhookOutboxService webhookOutboxService,
             TenantPolicyService tenantPolicyService,
+            DistributedLeaseLock leaseLock,
             ObjectMapper objectMapper,
             ApplicationEventPublisher eventPublisher,
             PlatformTransactionManager txManager,
@@ -116,6 +119,7 @@ public class TaskOrchestrationService {
         this.sseBroadcaster = sseBroadcaster;
         this.webhookOutboxService = webhookOutboxService;
         this.tenantPolicyService = tenantPolicyService;
+        this.leaseLock = leaseLock;
         this.objectMapper = objectMapper;
         this.eventPublisher = eventPublisher;
         this.requiresNewTx = new TransactionTemplate(txManager);
@@ -298,7 +302,15 @@ public class TaskOrchestrationService {
                 if (winner != null && winner.isPresent()) {
                     return winner.get();
                 }
-                throw dupEx;
+                if (attempt == maxAttempts) {
+                    throw dupEx;
+                }
+                try {
+                    Thread.sleep(10L * attempt);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw dupEx;
+                }
             } catch (ConcurrencyFailureException concEx) {
                 if (attempt == maxAttempts) {
                     throw concEx;
@@ -612,10 +624,19 @@ public class TaskOrchestrationService {
     }
 
     /**
-     * Sweeps stale PENDING HITL approvals older than `timeout`, marking them EXPIRED,
-     * cancelling their paused tasks, and reclaiming held sandbox containers so nothing leaks.
+     * Cluster leader-elected scheduled sweep for stale PENDING HITL approvals:
+     * acquires `DistributedLeaseLock` so only 1 replica executes DB scans per interval,
+     * and wraps execution in `requiresNewTx` to avoid Spring @Transactional self-invocation pitfalls.
      */
     @Scheduled(fixedDelayString = "${craft.approval.sweep-interval-ms:60000}")
+    public void scheduledExpireStaleApprovals() {
+        leaseLock.runWithLease(
+                "craft:lock:approval-expiry",
+                Duration.ofSeconds(45),
+                () -> requiresNewTx.execute(s -> expireStaleApprovalsOlderThan(Duration.ofMinutes(30)))
+        );
+    }
+
     @Transactional
     public int expireStaleApprovals() {
         return expireStaleApprovalsOlderThan(Duration.ofMinutes(30));
@@ -867,11 +888,23 @@ public class TaskOrchestrationService {
     }
 
     /**
+     * Cluster leader-elected scheduled sweep for Stuck-Task OOM Watchdog so multi-pod clusters
+     * avoid thundering-herd DB polling while preserving automatic failover on leader crash.
+     */
+    @Scheduled(fixedDelayString = "${craft.task.watchdog-interval-ms:60000}")
+    public void scheduledRecoverStaleActiveTasks() {
+        leaseLock.runWithLease(
+                "craft:lock:stale-task-watchdog",
+                Duration.ofSeconds(45),
+                this::recoverStaleActiveTasks
+        );
+    }
+
+    /**
      * Stuck-Task OOM Watchdog: reaps active tasks (`ALLOCATING`, `RUNNING`, `RESUMING`) whose worker
      * went silent beyond `staleTaskTimeoutMinutes`, destroys their sandbox container (no recycling),
      * evicts budget tracker cache, and enqueues an atomic `TASK_FAILED` outbox callback.
      */
-    @Scheduled(fixedDelayString = "${craft.task.watchdog-interval-ms:60000}")
     public int recoverStaleActiveTasks() {
         Instant cutoff = clock.instant().minus(Duration.ofMinutes(staleTaskTimeoutMinutes));
         List<AgentTaskEntity> stale = readOnlyTx.execute(

@@ -6,6 +6,9 @@ import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.InMemoryCommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamCommandDispatcher;
 import com.patchcraft.runtime.orchestrator.dispatch.RedisStreamEventConsumer;
+import com.patchcraft.runtime.orchestrator.lock.DistributedLeaseLock;
+import com.patchcraft.runtime.orchestrator.lock.InMemoryDistributedLeaseLock;
+import com.patchcraft.runtime.orchestrator.lock.RedisDistributedLeaseLock;
 import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
@@ -93,6 +96,18 @@ public class CraftRuntimeConfig {
     @ConditionalOnMissingBean
     public CommandDispatcher commandDispatcher() {
         return new InMemoryCommandDispatcher();
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "craft.dispatch.mode", havingValue = "redis")
+    public DistributedLeaseLock redisDistributedLeaseLock(StringRedisTemplate redisTemplate) {
+        return new RedisDistributedLeaseLock(redisTemplate);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(DistributedLeaseLock.class)
+    public DistributedLeaseLock inMemoryDistributedLeaseLock() {
+        return new InMemoryDistributedLeaseLock();
     }
 
     @Bean

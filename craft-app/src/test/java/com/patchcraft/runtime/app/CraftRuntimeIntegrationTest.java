@@ -197,7 +197,12 @@ class CraftRuntimeIntegrationTest {
                 .andExpect(jsonPath("$[0].stepCount").value(2));
 
         // 5b. Transactional Outbox enqueued atomically with TASK_FINISHED and delivers cleanly
+        // (wait briefly in case the @Scheduled outbox poller concurrently CAS-claimed this row a millisecond earlier)
         outboxService.dispatchDueBatch();
+        long waitDeadline = System.currentTimeMillis() + 2_000L;
+        while (!DELIVERED_WEBHOOK_KEYS.contains(taskId + ":TASK_FINISHED") && System.currentTimeMillis() < waitDeadline) {
+            Thread.sleep(20L);
+        }
         assertThat(DELIVERED_WEBHOOK_KEYS).contains(taskId + ":TASK_FINISHED");
         mockMvc.perform(get("/api/tasks/{taskId}/outbox", taskId))
                 .andExpect(status().isOk())
