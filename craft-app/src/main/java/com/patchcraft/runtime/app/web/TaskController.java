@@ -12,6 +12,7 @@ import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import org.springframework.data.domain.Page;
@@ -31,19 +32,22 @@ public class TaskController {
     private final WebhookOutboxService outboxService;
     private final AuditLogService auditLogService;
     private final DrainStateManager drainStateManager;
+    private final TelemetryMaintenanceService telemetryService;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
             TaskBudgetTracker budgetTracker,
             WebhookOutboxService outboxService,
             AuditLogService auditLogService,
-            DrainStateManager drainStateManager
+            DrainStateManager drainStateManager,
+            TelemetryMaintenanceService telemetryService
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
         this.outboxService = outboxService;
         this.auditLogService = auditLogService;
         this.drainStateManager = drainStateManager;
+        this.telemetryService = telemetryService;
     }
 
     public record SubmitTaskRequest(
@@ -196,5 +200,11 @@ public class TaskController {
     public List<CheckpointSummary> listTaskCheckpoints(@PathVariable String taskId) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return orchestrationService.listCheckpointSummaries(taskId);
+    }
+
+    @GetMapping("/{taskId}/bundle")
+    public TelemetryMaintenanceService.TaskForensicBundle exportTaskBundle(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return telemetryService.exportTaskBundle(taskId);
     }
 }

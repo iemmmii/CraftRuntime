@@ -10,6 +10,7 @@ import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -46,6 +47,7 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired TenantAuthFilter tenantAuthFilter;
     @Autowired DrainStateManager drainStateManager;
     @Autowired TaskOrchestrationService orchestrationService;
+    @Autowired TelemetryMaintenanceService telemetryService;
     @Autowired TenantPolicyService tenantPolicyService;
 
     @AfterEach
@@ -53,6 +55,7 @@ class SecurityAndWebhookIntegrationTest {
         tenantAuthFilter.setSecurityEnabled(false);
         drainStateManager.setDraining(false);
         orchestrationService.setClock(Clock.systemUTC());
+        telemetryService.setClock(Clock.systemUTC());
     }
 
     @Test
@@ -499,6 +502,78 @@ class SecurityAndWebhookIntegrationTest {
             mockMvc.perform(delete("/api/system/tenants/{id}/policy", tenantId)
                             .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
                     .andExpect(status().isNoContent());
+        }
+    }
+
+    @Test
+    void forensicBundleEnforcesTenantIsolationAndRetentionPurgesOnlyExpiredTerminalTelemetry() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String tokenA = jwtTokenService.issueToken("tenant-bundle-a", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String tokenB = jwtTokenService.issueToken("tenant-bundle-b", "bob", Set.of("USER"), Duration.ofMinutes(5));
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+
+        AgentTaskEntity terminalTask = orchestrationService.submitTask(
+                "tenant-bundle-a", "local://repo", "Completed task for retention test", 20_000L, null, null, null);
+        AgentTaskEntity activeTask = orchestrationService.submitTask(
+                "tenant-bundle-a", "local://repo", "Active task must survive purge", 20_000L, null, null, null);
+
+        try {
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "1.0", terminalTask.getTaskId(), 1, 1, EventType.TASK_FINISHED, Instant.now(), null,
+                    Map.of("exit_status", "Submitted")
+            ));
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "1.0", activeTask.getTaskId(), 1, 1, EventType.TOOL_CALL, Instant.now(), null,
+                    Map.of("command", "pytest")
+            ));
+
+            // 1. Cross-tenant bundle access blocked with 403; owning tenant receives full SHA-256 sealed bundle
+            mockMvc.perform(get("/api/tasks/{id}/bundle", terminalTask.getTaskId())
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(get("/api/tasks/{id}/bundle", terminalTask.getTaskId())
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.schemaVersion").value("1.0"))
+                    .andExpect(jsonPath("$.task.taskId").value(terminalTask.getTaskId()))
+                    .andExpect(jsonPath("$.events.length()").value(1))
+                    .andExpect(jsonPath("$.sha256Checksum").value(org.hamcrest.Matchers.matchesPattern("^[a-f0-9]{64}$")));
+
+            // 2. Non-admin cannot invoke telemetry retention purge -> 403
+            mockMvc.perform(post("/api/system/maintenance/purge-old-events")
+                            .param("retentionDays", "30")
+                            .param("dryRun", "true")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                    .andExpect(status().isForbidden());
+
+            // Advance telemetry clock by 45 days so terminalTask is past 30-day retention window
+            telemetryService.setClock(Clock.fixed(Instant.now().plus(Duration.ofDays(45)), ZoneOffset.UTC));
+
+            // 3. Dry run reports affected rows without deleting
+            mockMvc.perform(post("/api/system/maintenance/purge-old-events")
+                            .param("retentionDays", "30")
+                            .param("dryRun", "true")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.dryRun").value(true))
+                    .andExpect(jsonPath("$.eligibleTerminalTasks").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                    .andExpect(jsonPath("$.eventsAffected").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+            assertThat(orchestrationService.getEventsAfter(terminalTask.getTaskId(), 0)).hasSize(1);
+
+            // 4. Live purge deletes terminal task events while STRICTLY preserving active task events & task summary row!
+            mockMvc.perform(post("/api/system/maintenance/purge-old-events")
+                            .param("retentionDays", "30")
+                            .param("dryRun", "false")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.dryRun").value(false));
+
+            assertThat(orchestrationService.getEventsAfter(terminalTask.getTaskId(), 0)).isEmpty();
+            assertThat(orchestrationService.getTask(terminalTask.getTaskId()).getStatus()).isEqualTo(TaskStatus.COMPLETED);
+            assertThat(orchestrationService.getEventsAfter(activeTask.getTaskId(), 0)).hasSize(1);
+        } finally {
+            orchestrationService.cancelTask(activeTask.getTaskId());
         }
     }
 }

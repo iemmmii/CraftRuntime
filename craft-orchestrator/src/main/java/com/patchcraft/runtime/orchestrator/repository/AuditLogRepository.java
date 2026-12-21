@@ -7,6 +7,8 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.util.List;
+
 public interface AuditLogRepository extends JpaRepository<AuditLogEntity, Long> {
 
     @Query("SELECT a FROM AuditLogEntity a WHERE " +
@@ -17,4 +19,6 @@ public interface AuditLogRepository extends JpaRepository<AuditLogEntity, Long> 
             @Param("action") String action,
             Pageable pageable
     );
+
+    List<AuditLogEntity> findByResourceIdOrderByCreatedAtAsc(String resourceId);
 }

@@ -9,6 +9,7 @@ import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.SystemAnalyticsSnapshot;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import com.patchcraft.runtime.orchestrator.service.TenantUsageSnapshot;
 import com.patchcraft.runtime.registry.McpRegistryEntity;
@@ -33,6 +34,7 @@ public class RegistryAndMetricsController {
     private final LlmGatewayService gatewayService;
     private final DrainStateManager drainStateManager;
     private final TenantPolicyService tenantPolicyService;
+    private final TelemetryMaintenanceService telemetryService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -42,7 +44,8 @@ public class RegistryAndMetricsController {
             AuditLogService auditLogService,
             LlmGatewayService gatewayService,
             DrainStateManager drainStateManager,
-            TenantPolicyService tenantPolicyService
+            TenantPolicyService tenantPolicyService,
+            TelemetryMaintenanceService telemetryService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -52,6 +55,7 @@ public class RegistryAndMetricsController {
         this.gatewayService = gatewayService;
         this.drainStateManager = drainStateManager;
         this.tenantPolicyService = tenantPolicyService;
+        this.telemetryService = telemetryService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -248,5 +252,32 @@ public class RegistryAndMetricsController {
         });
         tenantPolicyService.deletePolicy(tenantId);
         auditLogService.record(tenantId, TenantContext.currentActor(), "TENANT_POLICY_DELETED", tenantId, Map.of());
+    }
+
+    @PostMapping("/api/system/maintenance/purge-old-events")
+    public TelemetryMaintenanceService.RetentionPurgeReport purgeExpiredTelemetry(
+            @RequestParam(defaultValue = "30") int retentionDays,
+            @RequestParam(defaultValue = "true") boolean dryRun
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to purge expired telemetry");
+            }
+        });
+        TelemetryMaintenanceService.RetentionPurgeReport report = telemetryService.purgeExpiredTerminalTelemetry(retentionDays, dryRun);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "TELEMETRY_RETENTION_PURGE",
+                "cluster",
+                Map.of(
+                        "dry_run", report.dryRun(),
+                        "retention_days", report.retentionDays(),
+                        "eligible_tasks", report.eligibleTerminalTasks(),
+                        "events_affected", report.eventsAffected(),
+                        "checkpoints_affected", report.checkpointsAffected()
+                )
+        );
+        return report;
     }
 }
