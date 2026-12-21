@@ -7,6 +7,7 @@ import org.springframework.web.client.RestClient;
 
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Map;
 
 /**
  * Hardened HTTP delivery client posting JSON callbacks with `X-Craft-Idempotency-Key`:
@@ -35,10 +36,23 @@ public class RestClientWebhookDeliveryClient implements WebhookDeliveryClient {
 
     @Override
     public void postJson(String targetUrl, String payloadJson, String idempotencyKey) {
-        ResponseEntity<Void> response = restClient.post()
+        postJson(targetUrl, payloadJson, idempotencyKey, Map.of());
+    }
+
+    @Override
+    public void postJson(String targetUrl, String payloadJson, String idempotencyKey, Map<String, String> extraHeaders) {
+        RestClient.RequestBodySpec spec = restClient.post()
                 .uri(targetUrl)
                 .contentType(MediaType.APPLICATION_JSON)
-                .header("X-Craft-Idempotency-Key", idempotencyKey)
+                .header("X-Craft-Idempotency-Key", idempotencyKey);
+        if (extraHeaders != null) {
+            for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    spec = spec.header(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        ResponseEntity<Void> response = spec
                 .body(payloadJson)
                 .retrieve()
                 .toBodilessEntity();

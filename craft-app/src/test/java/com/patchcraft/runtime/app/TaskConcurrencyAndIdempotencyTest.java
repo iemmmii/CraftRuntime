@@ -224,8 +224,11 @@ class TaskConcurrencyAndIdempotencyTest {
         com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
                 new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/hook", exchange -> {
+            // Drain request body before replying so JDK HttpClient never sees a premature TCP RST on keep-alive
+            exchange.getRequestBody().readAllBytes();
             String key = exchange.getRequestHeaders().getFirst("X-Craft-Idempotency-Key");
-            if (key != null) {
+            String sig = exchange.getRequestHeaders().getFirst("X-Craft-Signature-256");
+            if (key != null && sig != null && sig.startsWith("sha256=")) {
                 receivedKeys.add(key);
             }
             exchange.sendResponseHeaders(200, -1);

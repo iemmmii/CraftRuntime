@@ -9,6 +9,7 @@ import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -16,8 +17,12 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +50,7 @@ public class WebhookOutboxService {
     private final ObjectMapper objectMapper;
     private final WebhookUrlValidator urlValidator;
     private final TransactionTemplate requiresNewTx;
+    private final String signingSecret;
     private Clock clock = Clock.systemUTC();
 
     public WebhookOutboxService(
@@ -52,7 +58,17 @@ public class WebhookOutboxService {
             WebhookDeliveryClient deliveryClient,
             ObjectMapper objectMapper
     ) {
-        this(outboxRepo, deliveryClient, objectMapper, new WebhookUrlValidator(true), null);
+        this(outboxRepo, deliveryClient, objectMapper, new WebhookUrlValidator(true), null, "craft-dev-outbox-signing-secret");
+    }
+
+    public WebhookOutboxService(
+            WebhookOutboxRepository outboxRepo,
+            WebhookDeliveryClient deliveryClient,
+            ObjectMapper objectMapper,
+            WebhookUrlValidator urlValidator,
+            PlatformTransactionManager txManager
+    ) {
+        this(outboxRepo, deliveryClient, objectMapper, urlValidator, txManager, "craft-dev-outbox-signing-secret");
     }
 
     @Autowired
@@ -61,18 +77,31 @@ public class WebhookOutboxService {
             WebhookDeliveryClient deliveryClient,
             ObjectMapper objectMapper,
             WebhookUrlValidator urlValidator,
-            PlatformTransactionManager txManager
+            PlatformTransactionManager txManager,
+            @Value("${craft.webhook.outbox-signing-secret:craft-dev-outbox-signing-secret}") String signingSecret
     ) {
         this.outboxRepo = outboxRepo;
         this.deliveryClient = deliveryClient;
         this.objectMapper = objectMapper;
         this.urlValidator = urlValidator;
+        this.signingSecret = signingSecret != null ? signingSecret : "craft-dev-outbox-signing-secret";
         if (txManager != null) {
             TransactionTemplate tpl = new TransactionTemplate(txManager);
             tpl.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             this.requiresNewTx = tpl;
         } else {
             this.requiresNewTx = null;
+        }
+    }
+
+    public static String computeSignatureHeader(String timestampEpochSec, String payloadJson, String secret) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] digest = mac.doFinal((timestampEpochSec + "." + payloadJson).getBytes(StandardCharsets.UTF_8));
+            return "sha256=" + HexFormat.of().formatHex(digest);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to compute outbound HMAC-SHA256 signature", e);
         }
     }
 
@@ -149,7 +178,14 @@ public class WebhookOutboxService {
             String idempotencyKey = item.getTaskId() + ":" + item.getEventType();
             try {
                 urlValidator.validateOrThrow(item.getTargetUrl());
-                deliveryClient.postJson(item.getTargetUrl(), item.getPayloadJson(), idempotencyKey);
+                String ts = String.valueOf(now.getEpochSecond());
+                String sig = computeSignatureHeader(ts, item.getPayloadJson(), signingSecret);
+                deliveryClient.postJson(
+                        item.getTargetUrl(),
+                        item.getPayloadJson(),
+                        idempotencyKey,
+                        Map.of("X-Craft-Timestamp", ts, "X-Craft-Signature-256", sig)
+                );
                 finalizeDeliverySuccess(item, now);
                 deliveredCount++;
             } catch (Exception ex) {

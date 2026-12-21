@@ -10,6 +10,7 @@ import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.SystemAnalyticsSnapshot;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
+import com.patchcraft.runtime.orchestrator.service.TenantApiKeyService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import com.patchcraft.runtime.orchestrator.service.TenantUsageSnapshot;
 import com.patchcraft.runtime.registry.McpRegistryEntity;
@@ -35,6 +36,7 @@ public class RegistryAndMetricsController {
     private final DrainStateManager drainStateManager;
     private final TenantPolicyService tenantPolicyService;
     private final TelemetryMaintenanceService telemetryService;
+    private final TenantApiKeyService apiKeyService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -45,7 +47,8 @@ public class RegistryAndMetricsController {
             LlmGatewayService gatewayService,
             DrainStateManager drainStateManager,
             TenantPolicyService tenantPolicyService,
-            TelemetryMaintenanceService telemetryService
+            TelemetryMaintenanceService telemetryService,
+            TenantApiKeyService apiKeyService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -56,6 +59,7 @@ public class RegistryAndMetricsController {
         this.drainStateManager = drainStateManager;
         this.tenantPolicyService = tenantPolicyService;
         this.telemetryService = telemetryService;
+        this.apiKeyService = apiKeyService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -279,5 +283,56 @@ public class RegistryAndMetricsController {
                 )
         );
         return report;
+    }
+
+    @PostMapping("/api/system/tenants/{tenantId}/api-keys")
+    @ResponseStatus(HttpStatus.CREATED)
+    public TenantApiKeyService.IssuedApiKey issueTenantApiKey(
+            @PathVariable String tenantId,
+            @RequestBody(required = false) TenantApiKeyService.IssueApiKeyRequest req
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to issue tenant API keys");
+            }
+        });
+        TenantApiKeyService.IssuedApiKey issued = apiKeyService.issueKey(tenantId, req);
+        // Never log the plaintext apiKey secret into audit logs!
+        auditLogService.record(
+                tenantId,
+                TenantContext.currentActor(),
+                "API_KEY_ISSUED",
+                issued.keyId(),
+                Map.of("name", issued.name(), "key_prefix", issued.keyPrefix(), "roles", issued.roles())
+        );
+        return issued;
+    }
+
+    @GetMapping("/api/system/tenants/{tenantId}/api-keys")
+    public List<TenantApiKeyService.ApiKeyMetadata> listTenantApiKeys(@PathVariable String tenantId) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to list tenant API keys");
+            }
+        });
+        return apiKeyService.listKeysForTenant(tenantId);
+    }
+
+    @DeleteMapping("/api/system/api-keys/{keyId}")
+    public TenantApiKeyService.ApiKeyMetadata revokeTenantApiKey(@PathVariable String keyId) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to revoke tenant API keys");
+            }
+        });
+        TenantApiKeyService.ApiKeyMetadata revoked = apiKeyService.revokeKey(keyId);
+        auditLogService.record(
+                revoked.tenantId(),
+                TenantContext.currentActor(),
+                "API_KEY_REVOKED",
+                revoked.keyId(),
+                Map.of("key_prefix", revoked.keyPrefix())
+        );
+        return revoked;
     }
 }

@@ -9,6 +9,9 @@ import com.patchcraft.runtime.common.contract.AgentEvent;
 import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
+import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClient;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
+import com.patchcraft.runtime.orchestrator.repository.TenantApiKeyRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
@@ -49,6 +52,7 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired TaskOrchestrationService orchestrationService;
     @Autowired TelemetryMaintenanceService telemetryService;
     @Autowired TenantPolicyService tenantPolicyService;
+    @Autowired TenantApiKeyRepository apiKeyRepository;
 
     @AfterEach
     void tearDown() {
@@ -574,6 +578,108 @@ class SecurityAndWebhookIntegrationTest {
             assertThat(orchestrationService.getEventsAfter(activeTask.getTaskId(), 0)).hasSize(1);
         } finally {
             orchestrationService.cancelTask(activeTask.getTaskId());
+        }
+    }
+
+    @Test
+    void hashedTenantApiKeyAuthenticatesEnforcesIsolationAndRevokesCleanly() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String regularToken = jwtTokenService.issueToken("tenant-key-owner", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        // 1. Non-admin cannot issue API keys -> 403
+        mockMvc.perform(post("/api/system/tenants/tenant-key-owner/api-keys")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + regularToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name": "ci-runner", "roles": ["USER"], "ttlDays": 30}
+                                """))
+                .andExpect(status().isForbidden());
+
+        // 2. Admin issues API key -> 201 returning plaintext ONCE; DB stores ONLY SHA-256 hash!
+        MvcResult issuedRes = mockMvc.perform(post("/api/system/tenants/tenant-key-owner/api-keys")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name": "ci-runner", "roles": ["USER"], "ttlDays": 30}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.apiKey").value(org.hamcrest.Matchers.startsWith("ck_")))
+                .andReturn();
+
+        var issuedJson = objectMapper.readTree(issuedRes.getResponse().getContentAsString());
+        String keyId = issuedJson.get("keyId").asText();
+        String plaintextKey = issuedJson.get("apiKey").asText();
+
+        var persisted = apiKeyRepository.findById(keyId).orElseThrow();
+        assertThat(persisted.getKeyHash()).hasSize(64).doesNotContain(plaintextKey);
+
+        // 3. Plaintext key authenticates against /v1/models and own tenant usage, blocked on other tenant (403)
+        mockMvc.perform(get("/v1/models")
+                        .header(TenantAuthFilter.API_KEY_HEADER, plaintextKey))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/tenants/tenant-key-owner/usage")
+                        .header(TenantAuthFilter.API_KEY_HEADER, plaintextKey))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenantId").value("tenant-key-owner"));
+
+        mockMvc.perform(get("/api/tenants/tenant-other/usage")
+                        .header(TenantAuthFilter.API_KEY_HEADER, plaintextKey))
+                .andExpect(status().isForbidden());
+
+        // 4. Metadata listing exposes prefix only (never hash or plaintext secret)
+        MvcResult listRes = mockMvc.perform(get("/api/system/tenants/tenant-key-owner/api-keys")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(listRes.getResponse().getContentAsString())
+                .contains(keyId)
+                .doesNotContain(plaintextKey)
+                .doesNotContain(persisted.getKeyHash());
+
+        // 5. Revoke key -> subsequent request immediately rejected with 401!
+        mockMvc.perform(delete("/api/system/api-keys/{keyId}", keyId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.revoked").value(true));
+
+        mockMvc.perform(get("/api/tenants/tenant-key-owner/usage")
+                        .header(TenantAuthFilter.API_KEY_HEADER, plaintextKey))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void outboundWebhookDeliverySignsPayloadWithReplayResistantHmacSha256() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> gotSig = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> gotTs = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> gotBody = new java.util.concurrent.atomic.AtomicReference<>();
+
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/signed-hook", exchange -> {
+            gotSig.set(exchange.getRequestHeaders().getFirst("X-Craft-Signature-256"));
+            gotTs.set(exchange.getRequestHeaders().getFirst("X-Craft-Timestamp"));
+            gotBody.set(new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String payload = "{\"task_id\":\"task_sig_1\",\"status\":\"COMPLETED\"}";
+            String ts = "1766275200";
+            String expectedSig = WebhookOutboxService.computeSignatureHeader(ts, payload, "craft-dev-outbox-signing-secret");
+            RestClientWebhookDeliveryClient client = new RestClientWebhookDeliveryClient();
+            client.postJson(
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/signed-hook",
+                    payload,
+                    "task_sig_1:TASK_FINISHED",
+                    Map.of("X-Craft-Timestamp", ts, "X-Craft-Signature-256", expectedSig)
+            );
+            assertThat(gotTs.get()).isEqualTo(ts);
+            assertThat(gotSig.get()).isEqualTo(expectedSig).startsWith("sha256=");
+            assertThat(gotBody.get()).isEqualTo(payload);
+        } finally {
+            server.stop(0);
         }
     }
 }
