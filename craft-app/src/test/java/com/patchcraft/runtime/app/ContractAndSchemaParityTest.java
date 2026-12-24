@@ -70,7 +70,8 @@ class ContractAndSchemaParityTest {
                 "db/migration/V3__task_idempotency_key.sql",
                 "db/migration/V4__audit_log.sql",
                 "db/migration/V5__tenant_policy.sql",
-                "db/migration/V6__tenant_api_key.sql"
+                "db/migration/V6__tenant_api_key.sql",
+                "db/migration/V7__task_priority_and_tags.sql"
         }) {
             String sql = new ClassPathResource(migration).getContentAsString(StandardCharsets.UTF_8);
             assertThat(forbiddenNonMySqlType.matcher(sql).find())
@@ -78,5 +79,19 @@ class ContractAndSchemaParityTest {
                     .isFalse();
             assertThat(sql).isNotBlank();
         }
+    }
+
+    @Test
+    void kubernetesDeploymentWiresHealthProbesAndPreStopGracefulDrain() throws Exception {
+        Path k8sFile = Path.of("k8s", "deployment.yaml");
+        if (!Files.isRegularFile(k8sFile)) {
+            k8sFile = Path.of("..", "k8s", "deployment.yaml");
+        }
+        String yaml = Files.readString(k8sFile, StandardCharsets.UTF_8);
+        assertThat(yaml).contains("/actuator/health");
+        assertThat(yaml).contains("/api/system/drain?enabled=true");
+        assertThat(yaml).contains("X-Craft-Internal-Token");
+        assertThat(yaml).contains("PodDisruptionBudget");
+        assertThat(yaml).contains("HorizontalPodAutoscaler");
     }
 }

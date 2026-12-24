@@ -11,6 +11,7 @@ import com.patchcraft.runtime.orchestrator.lock.InMemoryDistributedLeaseLock;
 import com.patchcraft.runtime.orchestrator.lock.RedisDistributedLeaseLock;
 import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookDeliveryClient;
+import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TaskTerminalEvent;
@@ -114,6 +115,30 @@ public class CraftRuntimeConfig {
     @ConditionalOnMissingBean
     public WebhookDeliveryClient webhookDeliveryClient() {
         return new RestClientWebhookDeliveryClient();
+    }
+
+    @Bean
+    public io.micrometer.core.instrument.binder.MeterBinder craftRuntimeOperationalMetrics(
+            WebhookOutboxService outboxService,
+            DrainStateManager drainStateManager
+    ) {
+        return registry -> {
+            io.micrometer.core.instrument.FunctionCounter.builder(
+                            "craft.outbox.delivered", outboxService, WebhookOutboxService::getTotalDelivered)
+                    .description("Total webhook callbacks successfully delivered by Transactional Outbox")
+                    .register(registry);
+            io.micrometer.core.instrument.FunctionCounter.builder(
+                            "craft.outbox.failed", outboxService, WebhookOutboxService::getTotalFailedAttempts)
+                    .description("Total failed webhook delivery attempts")
+                    .register(registry);
+            io.micrometer.core.instrument.FunctionCounter.builder(
+                            "craft.outbox.dead_lettered", outboxService, WebhookOutboxService::getTotalDeadLettered)
+                    .description("Total webhook deliveries routed to DEAD_LETTER")
+                    .register(registry);
+            Gauge.builder("craft.node.draining", drainStateManager, d -> d.isDraining() ? 1.0 : 0.0)
+                    .description("1 when CraftRuntime node is draining for rolling upgrade, 0 otherwise")
+                    .register(registry);
+        };
     }
 
     @Bean

@@ -190,10 +190,32 @@ public class TaskOrchestrationService {
             String callbackUrl,
             String idempotencyKey
     ) {
+        return submitTask(tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl, primaryModel, policy, callbackUrl, idempotencyKey, null, null);
+    }
+
+    public AgentTaskEntity submitTask(
+            String tenantId,
+            String repoUrl,
+            String problemStatement,
+            Long tokenBudget,
+            String llmProxyBaseUrl,
+            String primaryModel,
+            PolicyConfig policy,
+            String callbackUrl,
+            String idempotencyKey,
+            Integer priority,
+            List<String> tags
+    ) {
         String cleanCallback = (callbackUrl != null && !callbackUrl.isBlank()) ? callbackUrl.trim() : null;
         if (cleanCallback != null) {
             webhookOutboxService.validateCallbackUrl(cleanCallback);
         }
+
+        int effectivePriority = priority == null ? 5 : priority;
+        if (effectivePriority < 1 || effectivePriority > 10) {
+            throw new IllegalArgumentException("priority must be between 1 (highest) and 10 (lowest)");
+        }
+        String normalizedTagsCsv = normalizeTagsCsv(tags);
 
         String cleanIdem = (idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null;
         if (cleanIdem != null) {
@@ -221,6 +243,8 @@ public class TaskOrchestrationService {
                 t.setProblemStatement(problemStatement);
                 t.setStatus(TaskStatus.PENDING);
                 t.setTokenBudget(approvedBudget);
+                t.setPriority(effectivePriority);
+                t.setTagsCsv(normalizedTagsCsv);
                 return taskRepo.saveAndFlush(t);
             });
         } catch (DataIntegrityViolationException dupEx) {
@@ -698,16 +722,52 @@ public class TaskOrchestrationService {
 
     @Transactional(readOnly = true)
     public Page<AgentTaskEntity> searchTasks(String tenantId, TaskStatus status, String query, int page, int size) {
+        return searchTasks(tenantId, status, query, null, false, page, size);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<AgentTaskEntity> searchTasks(
+            String tenantId,
+            TaskStatus status,
+            String query,
+            String tag,
+            boolean sortByPriority,
+            int page,
+            int size
+    ) {
         String cleanTenant = (tenantId != null && !tenantId.isBlank()) ? tenantId.trim() : null;
         String cleanQuery = (query != null && !query.isBlank()) ? query.trim() : null;
+        String cleanTag = (tag != null && !tag.isBlank()) ? tag.trim().toLowerCase(java.util.Locale.ROOT) : null;
         int safePage = Math.max(0, page);
         int safeSize = Math.min(100, Math.max(1, size));
+        Sort sort = sortByPriority
+                ? Sort.by(Sort.Order.asc("priority"), Sort.Order.desc("createdAt"))
+                : Sort.by(Sort.Direction.DESC, "createdAt");
         return taskRepo.searchTasks(
                 cleanTenant,
                 status,
+                cleanTag,
                 cleanQuery,
-                PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAt"))
+                PageRequest.of(safePage, safeSize, sort)
         );
+    }
+
+    private static String normalizeTagsCsv(List<String> tags) {
+        if (tags == null || tags.isEmpty()) {
+            return null;
+        }
+        List<String> clean = tags.stream()
+                .filter(t -> t != null && !t.isBlank())
+                .map(t -> t.trim().toLowerCase(java.util.Locale.ROOT))
+                .peek(t -> {
+                    if (!t.matches("^[a-z0-9][a-z0-9_.-]{0,23}$")) {
+                        throw new IllegalArgumentException("Invalid task tag '" + t + "'; use 1..24 chars matching [a-z0-9_.-]");
+                    }
+                })
+                .distinct()
+                .limit(8)
+                .toList();
+        return clean.isEmpty() ? null : ("," + String.join(",", clean) + ",");
     }
 
     @Transactional(readOnly = true)

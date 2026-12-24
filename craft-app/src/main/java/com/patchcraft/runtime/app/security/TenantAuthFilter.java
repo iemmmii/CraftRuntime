@@ -97,6 +97,16 @@ public class TenantAuthFilter extends OncePerRequestFilter {
             }
         }
 
+        if (securityEnabled && path.equals("/api/system/drain") && hasValidInternalToken(request)) {
+            try {
+                TenantContext.set(new JwtTokenService.JwtPrincipal("system", "k8s-prestop", java.util.Set.of("ADMIN"), null));
+                filterChain.doFilter(request, response);
+                return;
+            } finally {
+                TenantContext.clear();
+            }
+        }
+
         boolean requiresJwt = securityEnabled
                 && path.startsWith("/api/")
                 && !path.startsWith("/api/webhooks/")

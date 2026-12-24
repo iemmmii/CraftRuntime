@@ -682,4 +682,73 @@ class SecurityAndWebhookIntegrationTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void taskPriorityTagsExactSearchAndK8sPreStopInternalDrainTokenWorkEndToEnd() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String userToken = jwtTokenService.issueToken("tenant-prio", "carol", Set.of("USER"), Duration.ofMinutes(5));
+
+        String lowId = null;
+        String urgentId = null;
+        try {
+            // 1. Submit low-priority task (priority=9, tag=reprod) and urgent task (priority=1, tag=prod)
+            MvcResult lowRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-prio", "problemStatement": "Background cleanup", "priority": 9, "tags": ["reprod", "low"]}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.priority").value(9))
+                    .andReturn();
+            lowId = objectMapper.readTree(lowRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            MvcResult urgentRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-prio", "problemStatement": "Critical prod outage", "priority": 1, "tags": ["prod", "p0"]}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.priority").value(1))
+                    .andReturn();
+            urgentId = objectMapper.readTree(urgentRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            // Invalid priority (>10) rejected with 400
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-prio", "problemStatement": "Bad prio", "priority": 99}
+                                    """))
+                    .andExpect(status().isBadRequest());
+
+            // 2. Priority-ordered search places priority=1 ahead of priority=9
+            mockMvc.perform(get("/api/tasks/search")
+                            .param("sortByPriority", "true")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.content[0].taskId").value(urgentId))
+                    .andExpect(jsonPath("$.content[0].priority").value(1));
+
+            // 3. Exact tag filter `tag=prod` matches ONLY urgentId and MUST NOT substring-match `reprod`!
+            mockMvc.perform(get("/api/tasks/search")
+                            .param("tag", "prod")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(1))
+                    .andExpect(jsonPath("$.content[0].taskId").value(urgentId));
+
+            // 4. K8s preStop hook can toggle drain using X-Craft-Internal-Token even when security is enabled!
+            mockMvc.perform(post("/api/system/drain")
+                            .param("enabled", "true")
+                            .header(TenantAuthFilter.INTERNAL_TOKEN_HEADER, "craft-internal-dev-token"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.draining").value(true));
+        } finally {
+            drainStateManager.setDraining(false);
+            if (lowId != null) orchestrationService.cancelTask(lowId);
+            if (urgentId != null) orchestrationService.cancelTask(urgentId);
+        }
+    }
 }

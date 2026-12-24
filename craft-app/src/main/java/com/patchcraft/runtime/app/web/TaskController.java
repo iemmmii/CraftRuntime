@@ -57,7 +57,9 @@ public class TaskController {
             Long tokenBudget,
             String primaryModel,
             PolicyConfig policy,
-            String callbackUrl
+            String callbackUrl,
+            Integer priority,
+            List<String> tags
     ) {}
 
     public record ForkTaskRequest(
@@ -84,7 +86,9 @@ public class TaskController {
                 req.primaryModel(),
                 req.policy(),
                 req.callbackUrl(),
-                idempotencyKey
+                idempotencyKey,
+                req.priority(),
+                req.tags()
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         auditLogService.record(
@@ -111,6 +115,8 @@ public class TaskController {
             @RequestParam(required = false) String tenantId,
             @RequestParam(required = false) TaskStatus status,
             @RequestParam(required = false) String q,
+            @RequestParam(required = false) String tag,
+            @RequestParam(defaultValue = "false") boolean sortByPriority,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size
     ) {
@@ -118,7 +124,7 @@ public class TaskController {
                 .filter(p -> !p.isAdmin())
                 .map(p -> p.tenantId())
                 .orElse(tenantId);
-        return orchestrationService.searchTasks(effectiveTenantId, status, q, page, size);
+        return orchestrationService.searchTasks(effectiveTenantId, status, q, tag, sortByPriority, page, size);
     }
 
     @GetMapping("/{taskId}")

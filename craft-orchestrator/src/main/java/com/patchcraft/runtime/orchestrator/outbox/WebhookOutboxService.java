@@ -26,6 +26,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Implements the Transactional Outbox Pattern:
@@ -51,6 +52,9 @@ public class WebhookOutboxService {
     private final WebhookUrlValidator urlValidator;
     private final TransactionTemplate requiresNewTx;
     private final String signingSecret;
+    private final AtomicLong totalDelivered = new AtomicLong(0);
+    private final AtomicLong totalFailedAttempts = new AtomicLong(0);
+    private final AtomicLong totalDeadLettered = new AtomicLong(0);
     private Clock clock = Clock.systemUTC();
 
     public WebhookOutboxService(
@@ -111,6 +115,18 @@ public class WebhookOutboxService {
 
     public void setClock(Clock clock) {
         this.clock = clock;
+    }
+
+    public long getTotalDelivered() {
+        return totalDelivered.get();
+    }
+
+    public long getTotalFailedAttempts() {
+        return totalFailedAttempts.get();
+    }
+
+    public long getTotalDeadLettered() {
+        return totalDeadLettered.get();
     }
 
     /**
@@ -187,8 +203,10 @@ public class WebhookOutboxService {
                         Map.of("X-Craft-Timestamp", ts, "X-Craft-Signature-256", sig)
                 );
                 finalizeDeliverySuccess(item, now);
+                totalDelivered.incrementAndGet();
                 deliveredCount++;
             } catch (Exception ex) {
+                totalFailedAttempts.incrementAndGet();
                 finalizeDeliveryFailure(item, now, ex);
             }
         }
@@ -239,6 +257,7 @@ public class WebhookOutboxService {
             if (nextAttempt >= target.getMaxRetries()) {
                 log.error("Outbox delivery {} exhausted {} retries; moving to DEAD_LETTER", target.getId(), target.getMaxRetries());
                 target.setStatus(WebhookOutboxStatus.DEAD_LETTER);
+                totalDeadLettered.incrementAndGet();
             } else {
                 long backoffSec = Math.min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (1L << (nextAttempt - 1)));
                 target.setStatus(WebhookOutboxStatus.RETRYING);

@@ -62,6 +62,12 @@ public class AgentTaskEntity {
     @Column(name = "last_seq_id", nullable = false)
     private long lastSeqId = 0L;
 
+    @Column(name = "priority", nullable = false)
+    private int priority = 5;
+
+    @Column(name = "tags_csv", length = 256)
+    private String tagsCsv;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -112,6 +118,10 @@ public class AgentTaskEntity {
     public void setCostUsd(double costUsd) { this.costUsd = costUsd; }
     public long getLastSeqId() { return lastSeqId; }
     public void setLastSeqId(long lastSeqId) { this.lastSeqId = lastSeqId; }
+    public int getPriority() { return priority; }
+    public void setPriority(int priority) { this.priority = priority; }
+    public String getTagsCsv() { return tagsCsv; }
+    public void setTagsCsv(String tagsCsv) { this.tagsCsv = tagsCsv; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

@@ -26,11 +26,13 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
     @Query("SELECT t FROM AgentTaskEntity t WHERE " +
             "(:tenantId IS NULL OR t.tenantId = :tenantId) AND " +
             "(:status IS NULL OR t.status = :status) AND " +
+            "(:tag IS NULL OR COALESCE(t.tagsCsv, '') LIKE CONCAT('%,', :tag, ',%')) AND " +
             "(:q IS NULL OR LOWER(t.problemStatement) LIKE LOWER(CONCAT('%', :q, '%')) " +
             "OR LOWER(COALESCE(t.repoUrl, '')) LIKE LOWER(CONCAT('%', :q, '%')))")
     Page<AgentTaskEntity> searchTasks(
             @Param("tenantId") String tenantId,
             @Param("status") TaskStatus status,
+            @Param("tag") String tag,
             @Param("q") String query,
             Pageable pageable
     );

@@ -1,0 +1,134 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: craft-runtime
+  labels:
+    app: craft-runtime
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: craft-runtime
+  template:
+    metadata:
+      labels:
+        app: craft-runtime
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/actuator/prometheus"
+        prometheus.io/port: "8080"
+    spec:
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+        - name: craft-runtime
+          image: ghcr.io/iemmmii/craft-runtime:latest
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+            - name: CRAFT_SECURITY_ENABLED
+              value: "true"
+            - name: CRAFT_DISPATCH_MODE
+              value: "redis"
+            - name: CRAFT_SECURITY_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: craft-runtime-secrets
+                  key: jwt-secret
+            - name: CRAFT_SECURITY_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: craft-runtime-secrets
+                  key: internal-token
+            - name: CRAFT_WEBHOOK_OUTBOX_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: craft-runtime-secrets
+                  key: outbox-signing-secret
+            - name: DEEPSEEK_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: craft-runtime-secrets
+                  key: deepseek-api-key
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "768Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    wget -qO- --method=POST --header="X-Craft-Internal-Token: ${CRAFT_SECURITY_INTERNAL_TOKEN}" "http://127.0.0.1:8080/api/system/drain?enabled=true" || true
+                    sleep 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: craft-runtime
+spec:
+  selector:
+    app: craft-runtime
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: craft-runtime-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: craft-runtime
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: craft-runtime-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: craft-runtime
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
