@@ -739,6 +739,17 @@ class SecurityAndWebhookIntegrationTest {
                     .andExpect(jsonPath("$.totalElements").value(1))
                     .andExpect(jsonPath("$.content[0].taskId").value(urgentId));
 
+            // Wildcard tag filter `%` rejected with 400
+            mockMvc.perform(get("/api/tasks/search")
+                            .param("tag", "%")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isBadRequest());
+
+            // K8s liveness probe endpoint enabled and returning 200 UP
+            mockMvc.perform(get("/actuator/health/liveness"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("UP"));
+
             // 4. K8s preStop hook can toggle drain using X-Craft-Internal-Token even when security is enabled!
             mockMvc.perform(post("/api/system/drain")
                             .param("enabled", "true")

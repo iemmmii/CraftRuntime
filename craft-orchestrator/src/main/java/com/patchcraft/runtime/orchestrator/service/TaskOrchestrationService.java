@@ -738,6 +738,9 @@ public class TaskOrchestrationService {
         String cleanTenant = (tenantId != null && !tenantId.isBlank()) ? tenantId.trim() : null;
         String cleanQuery = (query != null && !query.isBlank()) ? query.trim() : null;
         String cleanTag = (tag != null && !tag.isBlank()) ? tag.trim().toLowerCase(java.util.Locale.ROOT) : null;
+        if (cleanTag != null && !cleanTag.matches("^[a-z0-9][a-z0-9_.-]{0,23}$")) {
+            throw new IllegalArgumentException("Invalid tag filter '" + cleanTag + "'; wildcards are not permitted");
+        }
         int safePage = Math.max(0, page);
         int safeSize = Math.min(100, Math.max(1, size));
         Sort sort = sortByPriority
