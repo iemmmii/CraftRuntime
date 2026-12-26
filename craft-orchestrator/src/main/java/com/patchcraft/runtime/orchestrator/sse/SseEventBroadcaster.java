@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -16,6 +17,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -31,6 +33,8 @@ public class SseEventBroadcaster {
 
     private final Map<String, CopyOnWriteArrayList<Subscriber>> subscribers = new ConcurrentHashMap<>();
     private final AtomicInteger totalSubscribers = new AtomicInteger(0);
+    private final AtomicLong totalEventsBroadcast = new AtomicLong(0);
+    private final AtomicLong totalKeepAlivePings = new AtomicLong(0);
     private final int maxSubscribersPerTask;
     private final int maxTotalSubscribers;
 
@@ -99,11 +103,44 @@ public class SseEventBroadcaster {
         }
         for (Subscriber sub : list) {
             synchronized (sub) {
-                if (!sub.sendIfNewer(event)) {
+                if (sub.sendIfNewer(event)) {
+                    totalEventsBroadcast.incrementAndGet();
+                } else {
                     removeSubscriber(event.getTaskId(), sub);
                 }
             }
         }
+    }
+
+    /**
+     * Periodic SSE comment heartbeat (`: keep-alive`) preventing reverse proxies (Nginx/ALB/Ingress)
+     * from reaping idle long-running agent streams and eagerly evicting half-open dead sockets.
+     */
+    @Scheduled(fixedDelayString = "${craft.sse.keepalive-interval-ms:25000}")
+    public int sendKeepAliveHeartbeats() {
+        int sent = 0;
+        for (Map.Entry<String, CopyOnWriteArrayList<Subscriber>> entry : subscribers.entrySet()) {
+            String taskId = entry.getKey();
+            for (Subscriber sub : entry.getValue()) {
+                synchronized (sub) {
+                    if (sub.sendKeepAlive(taskId)) {
+                        totalKeepAlivePings.incrementAndGet();
+                        sent++;
+                    } else {
+                        removeSubscriber(taskId, sub);
+                    }
+                }
+            }
+        }
+        return sent;
+    }
+
+    public long getTotalEventsBroadcast() {
+        return totalEventsBroadcast.get();
+    }
+
+    public long getTotalKeepAlivePings() {
+        return totalKeepAlivePings.get();
     }
 
     public int activeSubscribers(String taskId) {
@@ -136,6 +173,21 @@ public class SseEventBroadcaster {
         Subscriber(SseEmitter emitter, long initialAfterSeqId) {
             this.emitter = emitter;
             this.lastSentSeqId = initialAfterSeqId;
+        }
+
+        boolean sendKeepAlive(String taskId) {
+            try {
+                emitter.send(SseEmitter.event().comment("keep-alive"));
+                return true;
+            } catch (IOException | IllegalStateException e) {
+                log.debug("Removing disconnected SSE emitter on keep-alive for task {}: {}", taskId, e.getMessage());
+                try {
+                    emitter.completeWithError(e);
+                } catch (RuntimeException ignored) {
+                    // Already completed or detached by container
+                }
+                return false;
+            }
         }
 
         boolean sendIfNewer(AgentEventEntity event) {

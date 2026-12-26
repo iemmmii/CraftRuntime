@@ -1,5 +1,6 @@
 package com.patchcraft.runtime.orchestrator.repository;
 
+import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import org.springframework.data.jpa.repository.JpaRepository;
 
@@ -11,6 +12,9 @@ public interface AgentEventRepository extends JpaRepository<AgentEventEntity, Lo
     Optional<AgentEventEntity> findByTaskIdAndSeqId(String taskId, long seqId);
 
     List<AgentEventEntity> findByTaskIdAndSeqIdGreaterThanOrderBySeqIdAsc(String taskId, long afterSeqId);
+
+    List<AgentEventEntity> findByTaskIdAndEventTypeAndSeqIdGreaterThanOrderBySeqIdAsc(
+            String taskId, EventType eventType, long afterSeqId);
 
     List<AgentEventEntity> findByTaskIdOrderBySeqIdAsc(String taskId);
 

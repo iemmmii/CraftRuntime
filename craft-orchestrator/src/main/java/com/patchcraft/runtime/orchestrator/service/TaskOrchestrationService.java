@@ -707,7 +707,15 @@ public class TaskOrchestrationService {
 
     @Transactional(readOnly = true)
     public List<AgentEventEntity> getEventsAfter(String taskId, long afterSeqId) {
+        return getEventsAfter(taskId, afterSeqId, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AgentEventEntity> getEventsAfter(String taskId, long afterSeqId, EventType eventType) {
         requireTask(taskId);
+        if (eventType != null) {
+            return eventRepo.findByTaskIdAndEventTypeAndSeqIdGreaterThanOrderBySeqIdAsc(taskId, eventType, afterSeqId);
+        }
         return eventRepo.findByTaskIdAndSeqIdGreaterThanOrderBySeqIdAsc(taskId, afterSeqId);
     }
 

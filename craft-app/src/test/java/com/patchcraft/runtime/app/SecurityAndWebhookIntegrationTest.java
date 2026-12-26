@@ -856,6 +856,32 @@ class SecurityAndWebhookIntegrationTest {
                     .andExpect(jsonPath("$.monthlyBudgetBurnPct").isNumber())
                     .andExpect(jsonPath("$.completionRatePct").value(0.0))
                     .andExpect(jsonPath("$.p95DurationMs").isNumber());
+
+            // 6. Event history supports eventType filtering & Web Console v2 serves priority/tags/batch-cancel UI
+            orchestrationService.ingestEvent(new com.patchcraft.runtime.common.contract.AgentEvent(
+                    "1.0", taskA1, 1L, 1, com.patchcraft.runtime.common.contract.EventType.THOUGHT,
+                    java.time.Instant.now(), incomingTraceId, java.util.Map.of("content", "thinking")
+            ));
+            orchestrationService.ingestEvent(new com.patchcraft.runtime.common.contract.AgentEvent(
+                    "1.0", taskA1, 2L, 1, com.patchcraft.runtime.common.contract.EventType.TOOL_CALL,
+                    java.time.Instant.now(), incomingTraceId, java.util.Map.of("command", "pytest -q")
+            ));
+            mockMvc.perform(get("/api/tasks/{id}/events/history", taskA1)
+                            .param("eventType", "TOOL_CALL")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.length()").value(1))
+                    .andExpect(jsonPath("$[0].eventType").value("TOOL_CALL"));
+
+            mockMvc.perform(get("/index.html"))
+                    .andExpect(status().isOk())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(
+                            org.hamcrest.Matchers.allOf(
+                                    org.hamcrest.Matchers.containsString("Batch Cancel Tag"),
+                                    org.hamcrest.Matchers.containsString("Tenant Governance"),
+                                    org.hamcrest.Matchers.containsString("sortByPriority")
+                            )
+                    ));
         } finally {
             if (taskA1 != null) orchestrationService.cancelTask(taskA1);
             if (taskA2 != null) orchestrationService.cancelTask(taskA2);

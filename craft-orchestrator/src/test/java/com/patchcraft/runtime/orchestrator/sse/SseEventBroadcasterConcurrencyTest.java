@@ -160,4 +160,34 @@ class SseEventBroadcasterConcurrencyTest {
                 .isInstanceOf(RateLimitExceededException.class);
         assertThat(broadcaster.totalActiveSubscribers()).isEqualTo(3);
     }
+
+    @Test
+    void keepAliveHeartbeatPingsActiveEmittersAndEvictsBrokenSockets() {
+        List<Boolean> failFlags = List.of(false, true);
+        java.util.concurrent.atomic.AtomicInteger idx = new java.util.concurrent.atomic.AtomicInteger(0);
+        SseEventBroadcaster broadcaster = new SseEventBroadcaster(10, 10) {
+            @Override
+            protected SseEmitter createEmitter(long timeoutMs) {
+                boolean shouldFail = failFlags.get(idx.getAndIncrement());
+                return new SseEmitter(timeoutMs) {
+                    @Override
+                    public void send(SseEventBuilder builder) throws IOException {
+                        if (shouldFail) {
+                            throw new IOException("Broken pipe");
+                        }
+                    }
+                };
+            }
+        };
+
+        broadcaster.subscribe("task-hb", 0L, List::of);
+        broadcaster.subscribe("task-hb", 0L, List::of);
+        assertThat(broadcaster.activeSubscribers("task-hb")).isEqualTo(2);
+
+        int sent = broadcaster.sendKeepAliveHeartbeats();
+        assertThat(sent).isEqualTo(1);
+        assertThat(broadcaster.getTotalKeepAlivePings()).isEqualTo(1L);
+        assertThat(broadcaster.activeSubscribers("task-hb")).isEqualTo(1);
+        assertThat(broadcaster.totalActiveSubscribers()).isEqualTo(1);
+    }
 }

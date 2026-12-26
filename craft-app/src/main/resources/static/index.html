@@ -65,9 +65,25 @@
         <textarea id="problem" rows="3">Fix OrderService.cancelOrder concurrency bug and verify mvn test passes.</textarea>
         <label>Token Budget</label>
         <input id="budget" type="number" value="120000" />
+        <div style="display:flex; gap:8px;">
+          <div style="flex:1;">
+            <label>Priority (1=P0 .. 10=Low)</label>
+            <input id="priority" type="number" min="1" max="10" value="5" />
+          </div>
+          <div style="flex:2;">
+            <label>Tags (comma-separated)</label>
+            <input id="tagsInput" placeholder="p0,prod,backend" />
+          </div>
+        </div>
         <label>Completion Callback URL (Transactional Outbox, optional)</label>
         <input id="callbackUrl" placeholder="https://hooks.example.com/patchcraft" />
         <button onclick="submitTask()">Launch Sandboxed Task</button>
+        <div id="lastTraceBanner" style="font-size:11px; color:var(--muted); margin-top:6px; font-family:monospace;"></div>
+      </div>
+
+      <div class="card" style="margin-top:14px;">
+        <h3>Tenant Governance &amp; LLM Gateway Health</h3>
+        <div id="tenantUsageBox" style="font-size:12px; color:var(--muted);">Loading tenant analytics...</div>
       </div>
 
       <div class="card" style="margin-top:14px;">
@@ -77,7 +93,7 @@
 
       <div class="card" style="margin-top:14px;">
         <h3>Tasks</h3>
-        <div style="display:flex; gap:6px; margin-bottom:8px;">
+        <div style="display:flex; gap:6px; margin-bottom:6px;">
           <input id="taskQuery" placeholder="Search taskId / problem..." oninput="refreshAll()" style="margin-top:0; flex:1;" />
           <select id="taskStatusFilter" onchange="refreshAll()" style="background:#090f1d; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px; font-size:12px;">
             <option value="">All</option>
@@ -85,7 +101,15 @@
             <option value="WAITING_APPROVAL">WAITING_APPROVAL</option>
             <option value="COMPLETED">COMPLETED</option>
             <option value="FAILED">FAILED</option>
+            <option value="CANCELLED">CANCELLED</option>
           </select>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px; font-size:12px;">
+          <input id="taskTagFilter" placeholder="Exact tag (e.g. prod)" oninput="refreshAll()" style="margin-top:0; flex:1;" />
+          <label style="margin:0; display:flex; align-items:center; gap:4px; white-space:nowrap; color:var(--text);">
+            <input id="sortByPriority" type="checkbox" onchange="refreshAll()" style="width:auto; margin:0;" /> Priority
+          </label>
+          <button class="reject" style="margin:0; padding:5px 8px;" onclick="batchCancelByTag()">Batch Cancel Tag</button>
         </div>
         <div id="taskList">No tasks yet.</div>
       </div>
@@ -136,11 +160,14 @@
     async function refreshAll() {
       const qVal = (document.getElementById('taskQuery')?.value || '').trim();
       const statusVal = document.getElementById('taskStatusFilter')?.value || '';
-      const taskUrl = (qVal || statusVal)
-        ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}`
+      const tagVal = (document.getElementById('taskTagFilter')?.value || '').trim().toLowerCase();
+      const sortPrio = Boolean(document.getElementById('sortByPriority')?.checked);
+      const activeTenant = (document.getElementById('tenantId')?.value || 'demo-tenant').trim() || 'demo-tenant';
+      const taskUrl = (qVal || statusVal || tagVal || sortPrio)
+        ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}${tagVal ? '&tag=' + encodeURIComponent(tagVal) : ''}${sortPrio ? '&sortByPriority=true' : ''}`
         : '/api/tasks';
 
-      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp] = await Promise.all([
+      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth] = await Promise.all([
         fetch('/api/system/sandbox-pool').then(r => r.json()),
         fetch(taskUrl).then(r => r.json()),
         fetch('/api/approvals/pending').then(r => r.json()),
@@ -148,7 +175,9 @@
         fetch('/api/system/outbox').then(r => r.ok ? r.json() : []),
         fetch('/api/system/analytics').then(r => r.ok ? r.json() : null),
         fetch('/api/system/audit?size=8').then(r => r.ok ? r.json() : { content: [] }),
-        fetch('/actuator/health').then(r => r.json()).catch(() => null)
+        fetch('/actuator/health').then(r => r.json()).catch(() => null),
+        fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/usage`).then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/system/gateway-health').then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
       const drainDetail = healthResp?.components?.craftRuntime?.details?.draining;
       if (typeof drainDetail === 'boolean') {
@@ -166,11 +195,31 @@
         `Warm Idle: <strong>${pool.warmIdleCount}</strong> | Active: <strong>${pool.activeLeaseCount}/${pool.maxTotal}</strong> | ` +
         `Warm Hits: <strong>${pool.warmPoolHits}</strong> | Cold Starts: <strong>${pool.coldStarts}</strong> | Reaped: <strong>${pool.totalReaped}</strong>${extraKpi}`;
 
+      if (tenantUsage || gwHealth) {
+        const burnPct = Math.min(100, Math.max(0, Number(tenantUsage?.monthlyBudgetBurnPct || 0)));
+        const tagChips = tenantUsage?.topTags
+          ? Object.entries(tenantUsage.topTags).map(([k, v]) => `<span class="pill" style="margin:2px 4px 0 0;">#${esc(k)} (${Number(v)})</span>`).join('')
+          : '';
+        const cbState = gwHealth ? esc(gwHealth.circuitBreakerState) : 'N/A';
+        const cbClass = cbState === 'CLOSED' ? 'COMPLETED' : 'FAILED';
+        document.getElementById('tenantUsageBox').innerHTML =
+          `<div>Tenant: <strong>${esc(tenantUsage?.tenantId || activeTenant)}</strong> (` +
+          `Tier: <strong>${esc(tenantUsage?.planTier || 'DEFAULT')}</strong>) | Active: <strong>${Number(tenantUsage?.activeTasks || 0)}/${Number(tenantUsage?.maxActiveTasks || 0)}</strong></div>` +
+          `<div style="margin-top:4px;">Completion: <strong>${Number(tenantUsage?.completionRatePct || 0).toFixed(1)}%</strong> | P95: <strong>${Number(tenantUsage?.p95DurationMs || 0)}ms</strong> | Spend: <strong>$${Number(tenantUsage?.totalCostUsd || 0).toFixed(4)}</strong> (${burnPct.toFixed(1)}% burn)</div>` +
+          `<div class="progress-wrap"><div class="progress-fill" style="width:${burnPct}%"></div></div>` +
+          `<div style="margin-top:6px;">LLM Gateway CB: <span class="pill ${cbClass}">${cbState}</span> | Reqs: <strong>${Number(gwHealth?.totalRequests || 0)}</strong> | Fallbacks: <strong>${Number(gwHealth?.fallbackCalls || 0)}</strong></div>` +
+          (tagChips ? `<div style="margin-top:6px;">Top Tags: ${tagChips}</div>` : '');
+      }
+
       document.getElementById('taskList').innerHTML = tasks.map(t => {
         const pct = Math.min(100, Math.round((t.tokenUsed / Math.max(1, t.tokenBudget)) * 100));
         const active = !['COMPLETED', 'FAILED', 'CANCELLED'].includes(t.status);
+        const prio = Number(t.priority || 5);
+        const parsedTags = String(t.tagsCsv || '').split(',').map(s => s.trim()).filter(Boolean);
+        const tagHtml = parsedTags.map(tg => `<span class="pill" style="margin-left:4px; background:#1e293b;">#${esc(tg)}</span>`).join('');
         return `<div style="padding:8px 0; border-bottom:1px solid var(--border); cursor:pointer;" onclick="selectTask('${esc(t.taskId)}')">` +
           `<div><strong>${esc(t.taskId)}</strong> <span class="pill ${esc(t.status)}">${esc(t.status)}</span>` +
+          ` <span class="pill" style="background:${prio <= 2 ? 'var(--err)' : '#334155'};">P${prio}</span>${tagHtml}` +
           (active ? ` <button class="reject" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); cancelTask('${esc(t.taskId)}')">Cancel</button>` : '') +
           ` <a class="nav-link" style="margin:0 0 0 6px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/bundle" target="_blank" onclick="event.stopPropagation();">Bundle</a>` +
           `</div>` +
@@ -235,7 +284,23 @@
       await refreshAll();
     }
 
+    async function batchCancelByTag() {
+      const tag = (document.getElementById('taskTagFilter')?.value || '').trim().toLowerCase();
+      if (!tag) {
+        alert('Enter an exact tag (e.g. prod) in the Tag filter box first.');
+        return;
+      }
+      await fetch('/api/tasks/batch-cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tag })
+      });
+      await refreshAll();
+    }
+
     async function submitTask() {
+      const rawTags = (document.getElementById('tagsInput')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+      const prioVal = Number(document.getElementById('priority')?.value || 5);
       const resp = await fetch('/api/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -244,12 +309,19 @@
           repoUrl: document.getElementById('repoUrl').value,
           problemStatement: document.getElementById('problem').value,
           tokenBudget: Number(document.getElementById('budget').value),
+          priority: Math.max(1, Math.min(10, isNaN(prioVal) ? 5 : prioVal)),
+          tags: rawTags.length ? rawTags : null,
           callbackUrl: document.getElementById('callbackUrl').value || null
         })
       });
+      const traceId = resp.headers.get('X-Trace-Id');
       const task = await resp.json();
+      const banner = document.getElementById('lastTraceBanner');
+      if (banner && traceId) {
+        banner.textContent = `W3C traceId: ${traceId}`;
+      }
       await refreshAll();
-      selectTask(task.taskId);
+      if (task.taskId) selectTask(task.taskId);
     }
 
     async function decide(approvalId, approved) {
@@ -286,7 +358,7 @@
       try {
         const ckpts = await fetch(`/api/tasks/${taskId}/checkpoints`).then(r => r.ok ? r.json() : []);
         if (!ckpts.length) {
-          bar.innerHTML = `No persisted checkpoints yet for <strong>${taskId}</strong>.`;
+          bar.innerHTML = `No persisted checkpoints yet for <strong>${esc(taskId)}</strong>.`;
           return;
         }
         bar.innerHTML = `<div style="margin-bottom:4px; color:var(--text);"><strong>Checkpoint DAG (${ckpts.length})</strong> — Time-Travel Fork anytime:</div>` +

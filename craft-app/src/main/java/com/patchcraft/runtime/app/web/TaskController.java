@@ -2,6 +2,7 @@ package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.TenantContext;
+import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.PolicyConfig;
 import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
@@ -142,10 +143,11 @@ public class TaskController {
     @GetMapping("/{taskId}/events/history")
     public List<AgentEventEntity> listEventHistory(
             @PathVariable String taskId,
-            @RequestParam(defaultValue = "0") long afterSeqId
+            @RequestParam(defaultValue = "0") long afterSeqId,
+            @RequestParam(required = false) EventType eventType
     ) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
-        return orchestrationService.getEventsAfter(taskId, afterSeqId);
+        return orchestrationService.getEventsAfter(taskId, afterSeqId, eventType);
     }
 
     @GetMapping(value = "/{taskId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

@@ -15,6 +15,7 @@ import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TaskTerminalEvent;
+import com.patchcraft.runtime.orchestrator.sse.SseEventBroadcaster;
 import com.patchcraft.runtime.sandbox.DockerClientAdapter;
 import com.patchcraft.runtime.sandbox.ProcessDockerClientAdapter;
 import com.patchcraft.runtime.sandbox.SandboxPoolProperties;
@@ -120,7 +121,8 @@ public class CraftRuntimeConfig {
     @Bean
     public io.micrometer.core.instrument.binder.MeterBinder craftRuntimeOperationalMetrics(
             WebhookOutboxService outboxService,
-            DrainStateManager drainStateManager
+            DrainStateManager drainStateManager,
+            SseEventBroadcaster sseBroadcaster
     ) {
         return registry -> {
             io.micrometer.core.instrument.FunctionCounter.builder(
@@ -137,6 +139,13 @@ public class CraftRuntimeConfig {
                     .register(registry);
             Gauge.builder("craft.node.draining", drainStateManager, d -> d.isDraining() ? 1.0 : 0.0)
                     .description("1 when CraftRuntime node is draining for rolling upgrade, 0 otherwise")
+                    .register(registry);
+            Gauge.builder("craft.sse.active_connections", sseBroadcaster, SseEventBroadcaster::totalActiveSubscribers)
+                    .description("Active live Server-Sent Event (SSE) trace subscribers")
+                    .register(registry);
+            io.micrometer.core.instrument.FunctionCounter.builder(
+                            "craft.sse.events_broadcast", sseBroadcaster, SseEventBroadcaster::getTotalEventsBroadcast)
+                    .description("Total real-time agent events broadcast to live SSE subscribers")
                     .register(registry);
         };
     }
