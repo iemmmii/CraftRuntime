@@ -45,7 +45,10 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -890,6 +893,61 @@ public class TaskOrchestrationService {
         return taskRepo.sumCostUsdByTenantId(tenantId);
     }
 
+    public record BatchCancelResult(
+            int requestedCount,
+            int cancelledCount,
+            int skippedTerminalCount,
+            int forbiddenCount,
+            List<String> cancelledTaskIds
+    ) {}
+
+    public BatchCancelResult batchCancelTasks(String callerTenantId, boolean isAdmin, List<String> taskIds, String tag) {
+        List<AgentTaskEntity> targets = new ArrayList<>();
+        if (taskIds != null && !taskIds.isEmpty()) {
+            if (taskIds.size() > 50) {
+                throw new IllegalArgumentException("batchCancel supports at most 50 taskIds per request");
+            }
+            for (String id : new LinkedHashSet<>(taskIds)) {
+                if (id != null && !id.isBlank()) {
+                    taskRepo.findById(id.trim()).ifPresent(targets::add);
+                }
+            }
+        } else if (tag != null && !tag.isBlank()) {
+            String normalizedTag = tag.trim().toLowerCase();
+            if (!normalizedTag.matches("^[a-z0-9][a-z0-9_.-]{0,23}$")) {
+                throw new IllegalArgumentException("Invalid tag filter '" + tag + "'");
+            }
+            String tenantScope = isAdmin ? null : callerTenantId;
+            Page<AgentTaskEntity> matched = taskRepo.searchTasks(
+                    tenantScope,
+                    null,
+                    normalizedTag,
+                    null,
+                    PageRequest.of(0, 50, Sort.by(Sort.Direction.DESC, "createdAt"))
+            );
+            targets.addAll(matched.getContent());
+        } else {
+            throw new IllegalArgumentException("Provide either non-empty taskIds or a tag filter");
+        }
+
+        List<String> cancelledIds = new ArrayList<>();
+        int skippedTerminal = 0;
+        int forbidden = 0;
+        for (AgentTaskEntity t : targets) {
+            if (!isAdmin && callerTenantId != null && !callerTenantId.equals(t.getTenantId())) {
+                forbidden++;
+                continue;
+            }
+            if (t.getStatus().isTerminal()) {
+                skippedTerminal++;
+                continue;
+            }
+            cancelTask(t.getTaskId());
+            cancelledIds.add(t.getTaskId());
+        }
+        return new BatchCancelResult(targets.size(), cancelledIds.size(), skippedTerminal, forbidden, cancelledIds);
+    }
+
     @Transactional(readOnly = true)
     public TenantUsageSnapshot getTenantUsage(String tenantId) {
         TenantPolicyService.EffectiveTenantPolicy policy = tenantPolicyService.getEffectivePolicy(tenantId);
@@ -897,6 +955,54 @@ public class TaskOrchestrationService {
         for (TaskStatus st : TaskStatus.values()) {
             tasksByStatus.put(st.name(), taskRepo.countByTenantIdAndStatus(tenantId, st));
         }
+        double totalCost = taskRepo.sumCostUsdByTenantId(tenantId);
+        double burnPct = policy.monthlyBudgetUsd() > 0.0
+                ? Math.round((totalCost / policy.monthlyBudgetUsd()) * 10000.0) / 100.0
+                : 0.0;
+        long completed = tasksByStatus.getOrDefault(TaskStatus.COMPLETED.name(), 0L);
+        long failed = tasksByStatus.getOrDefault(TaskStatus.FAILED.name(), 0L);
+        long cancelled = tasksByStatus.getOrDefault(TaskStatus.CANCELLED.name(), 0L);
+        long terminalTotal = completed + failed + cancelled;
+        double completionRatePct = terminalTotal > 0
+                ? Math.round(((double) completed / terminalTotal) * 10000.0) / 100.0
+                : 0.0;
+
+        List<AgentTaskEntity> tenantTasks = taskRepo.findByTenantIdOrderByCreatedAtDesc(tenantId);
+        List<Long> terminalDurationsMs = new ArrayList<>();
+        Map<String, Long> tagFreq = new LinkedHashMap<>();
+        for (AgentTaskEntity t : tenantTasks) {
+            if (t.getStatus().isTerminal() && t.getCreatedAt() != null && t.getUpdatedAt() != null) {
+                long ms = Math.max(0L, Duration.between(t.getCreatedAt(), t.getUpdatedAt()).toMillis());
+                terminalDurationsMs.add(ms);
+            }
+            String rawTags = t.getTagsCsv();
+            if (rawTags != null && !rawTags.isBlank()) {
+                for (String tagItem : rawTags.split(",")) {
+                    String cleanTag = tagItem.trim();
+                    if (!cleanTag.isEmpty()) {
+                        tagFreq.merge(cleanTag, 1L, Long::sum);
+                    }
+                }
+            }
+        }
+        long avgDurationMs = 0L;
+        long p95DurationMs = 0L;
+        if (!terminalDurationsMs.isEmpty()) {
+            Collections.sort(terminalDurationsMs);
+            long sum = 0L;
+            for (long d : terminalDurationsMs) {
+                sum += d;
+            }
+            avgDurationMs = sum / terminalDurationsMs.size();
+            int p95Idx = (int) Math.ceil(0.95 * terminalDurationsMs.size()) - 1;
+            p95DurationMs = terminalDurationsMs.get(Math.max(0, Math.min(p95Idx, terminalDurationsMs.size() - 1)));
+        }
+        Map<String, Long> topTags = new LinkedHashMap<>();
+        tagFreq.entrySet().stream()
+                .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
+                .limit(10)
+                .forEach(e -> topTags.put(e.getKey(), e.getValue()));
+
         return new TenantUsageSnapshot(
                 tenantId,
                 policy.planTier(),
@@ -907,7 +1013,12 @@ public class TaskOrchestrationService {
                 policy.monthlyBudgetUsd(),
                 tasksByStatus,
                 taskRepo.sumTokensUsedByTenantId(tenantId),
-                taskRepo.sumCostUsdByTenantId(tenantId)
+                totalCost,
+                burnPct,
+                completionRatePct,
+                avgDurationMs,
+                p95DurationMs,
+                topTags
         );
     }
 

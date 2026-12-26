@@ -762,4 +762,104 @@ class SecurityAndWebhookIntegrationTest {
             if (urgentId != null) orchestrationService.cancelTask(urgentId);
         }
     }
+
+    @Test
+    void w3cTraceparentPropagationEnrichedTenantAnalyticsAndTenantScopedBatchCancelWorkEndToEnd() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String tenantA = "tenant-obs-a";
+        String tenantB = "tenant-obs-b";
+        String tokenA = jwtTokenService.issueToken(tenantA, "dev-a", Set.of("USER"), Duration.ofMinutes(5));
+        String tokenB = jwtTokenService.issueToken(tenantB, "dev-b", Set.of("USER"), Duration.ofMinutes(5));
+
+        String incomingTraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+        String incomingParentSpan = "00f067aa0ba902b7";
+        String incomingTraceparent = "00-" + incomingTraceId + "-" + incomingParentSpan + "-01";
+
+        String taskA1 = null;
+        String taskA2 = null;
+        String taskB1 = null;
+        try {
+            // 1. Valid W3C traceparent preserves traceId while minting a fresh child spanId
+            MvcResult r1 = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA)
+                            .header("traceparent", incomingTraceparent)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-obs-a", "problemStatement": "Canary rollout task 1", "tags": ["canary", "backend"]}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("X-Trace-Id", incomingTraceId))
+                    .andReturn();
+            String respTraceparent = r1.getResponse().getHeader("traceparent");
+            assertThat(respTraceparent).startsWith("00-" + incomingTraceId + "-").endsWith("-01");
+            assertThat(respTraceparent).isNotEqualTo(incomingTraceparent);
+            taskA1 = objectMapper.readTree(r1.getResponse().getContentAsString()).get("taskId").asText();
+
+            // 2. Malformed / all-zero traceparent is safely replaced by a newly minted valid W3C traceparent
+            MvcResult r2 = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA)
+                            .header("traceparent", "00-00000000000000000000000000000000-0000000000000000-01")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-obs-a", "problemStatement": "Canary rollout task 2", "tags": ["canary"]}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            String mintedTraceId = r2.getResponse().getHeader("X-Trace-Id");
+            assertThat(mintedTraceId).matches("^[0-9a-f]{32}$").isNotEqualTo("00000000000000000000000000000000");
+            taskA2 = objectMapper.readTree(r2.getResponse().getContentAsString()).get("taskId").asText();
+
+            // Tenant B task with same tag MUST remain untouched by Tenant A's batch cancel
+            MvcResult rB = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-obs-b", "problemStatement": "Tenant B task", "tags": ["canary"]}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            taskB1 = objectMapper.readTree(rB.getResponse().getContentAsString()).get("taskId").asText();
+
+            // 3. Tenant A batch-cancels by tag=canary -> cancels A1 & A2, NEVER cancels Tenant B's task!
+            mockMvc.perform(post("/api/tasks/batch-cancel")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tag": "canary"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.cancelledCount").value(2))
+                    .andExpect(jsonPath("$.forbiddenCount").value(0));
+
+            assertThat(orchestrationService.getTask(taskA1).getStatus()).isEqualTo(TaskStatus.CANCELLED);
+            assertThat(orchestrationService.getTask(taskA2).getStatus()).isEqualTo(TaskStatus.CANCELLED);
+            assertThat(orchestrationService.getTask(taskB1).getStatus()).isNotEqualTo(TaskStatus.CANCELLED);
+
+            // 4. Tenant A trying explicit batch-cancel containing Tenant B's taskId -> counted as forbidden, NOT cancelled!
+            mockMvc.perform(post("/api/tasks/batch-cancel")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"taskIds\": [\"" + taskA1 + "\", \"" + taskB1 + "\"]}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.cancelledCount").value(0))
+                    .andExpect(jsonPath("$.skippedTerminalCount").value(1))
+                    .andExpect(jsonPath("$.forbiddenCount").value(1));
+            assertThat(orchestrationService.getTask(taskB1).getStatus()).isNotEqualTo(TaskStatus.CANCELLED);
+
+            // 5. Enriched TenantUsageSnapshot exposes topTags, completionRatePct, burnPct, and duration latency metrics
+            mockMvc.perform(get("/api/tenants/{id}/usage", tenantA)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.tenantId").value(tenantA))
+                    .andExpect(jsonPath("$.topTags.canary").value(2))
+                    .andExpect(jsonPath("$.topTags.backend").value(1))
+                    .andExpect(jsonPath("$.monthlyBudgetBurnPct").isNumber())
+                    .andExpect(jsonPath("$.completionRatePct").value(0.0))
+                    .andExpect(jsonPath("$.p95DurationMs").isNumber());
+        } finally {
+            if (taskA1 != null) orchestrationService.cancelTask(taskA1);
+            if (taskA2 != null) orchestrationService.cancelTask(taskA2);
+            if (taskB1 != null) orchestrationService.cancelTask(taskB1);
+        }
+    }
 }

@@ -12,5 +12,10 @@ public record TenantUsageSnapshot(
         double monthlyBudgetUsd,
         Map<String, Long> tasksByStatus,
         long totalTokensUsed,
-        double totalCostUsd
+        double totalCostUsd,
+        double monthlyBudgetBurnPct,
+        double completionRatePct,
+        long avgDurationMs,
+        long p95DurationMs,
+        Map<String, Long> topTags
 ) {}

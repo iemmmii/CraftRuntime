@@ -67,6 +67,11 @@ public class TaskController {
             String overrideInstruction
     ) {}
 
+    public record BatchCancelRequest(
+            List<String> taskIds,
+            String tag
+    ) {}
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public AgentTaskEntity submitTask(
@@ -179,6 +184,31 @@ public class TaskController {
                 Map.of("parent_task_id", taskId, "checkpoint_id", req.checkpointId())
         );
         return forked;
+    }
+
+    @PostMapping("/batch-cancel")
+    public TaskOrchestrationService.BatchCancelResult batchCancelTasks(@RequestBody BatchCancelRequest req) {
+        String callerTenantId = TenantContext.current().map(p -> p.tenantId()).orElse(null);
+        boolean isAdmin = TenantContext.current().map(p -> p.isAdmin()).orElse(true);
+        TaskOrchestrationService.BatchCancelResult result = orchestrationService.batchCancelTasks(
+                callerTenantId,
+                isAdmin,
+                req.taskIds(),
+                req.tag()
+        );
+        auditLogService.record(
+                callerTenantId != null ? callerTenantId : "system",
+                TenantContext.currentActor(),
+                "TASKS_BATCH_CANCELLED",
+                req.tag() != null ? ("tag:" + req.tag()) : "explicit_ids",
+                Map.of(
+                        "requested", result.requestedCount(),
+                        "cancelled", result.cancelledCount(),
+                        "skipped_terminal", result.skippedTerminalCount(),
+                        "forbidden", result.forbiddenCount()
+                )
+        );
+        return result;
     }
 
     @PostMapping("/{taskId}/cancel")

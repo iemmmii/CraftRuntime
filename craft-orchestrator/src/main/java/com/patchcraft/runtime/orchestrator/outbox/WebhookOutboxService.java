@@ -8,6 +8,7 @@ import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus;
 import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -154,6 +155,10 @@ public class WebhookOutboxService {
         envelope.put("token_used", task.getTokenUsed());
         envelope.put("cost_usd", task.getCostUsd());
         envelope.put("timestamp", now.toString());
+        String activeTraceparent = MDC.get("traceparent");
+        if (activeTraceparent != null && !activeTraceparent.isBlank()) {
+            envelope.put("traceparent", activeTraceparent);
+        }
         if (details != null && !details.isEmpty()) {
             envelope.put("details", details);
         }
@@ -196,11 +201,18 @@ public class WebhookOutboxService {
                 urlValidator.validateOrThrow(item.getTargetUrl());
                 String ts = String.valueOf(now.getEpochSecond());
                 String sig = computeSignatureHeader(ts, item.getPayloadJson(), signingSecret);
+                Map<String, String> headers = new LinkedHashMap<>();
+                headers.put("X-Craft-Timestamp", ts);
+                headers.put("X-Craft-Signature-256", sig);
+                String traceparent = extractTraceparent(item.getPayloadJson());
+                if (traceparent != null) {
+                    headers.put("traceparent", traceparent);
+                }
                 deliveryClient.postJson(
                         item.getTargetUrl(),
                         item.getPayloadJson(),
                         idempotencyKey,
-                        Map.of("X-Craft-Timestamp", ts, "X-Craft-Signature-256", sig)
+                        headers
                 );
                 finalizeDeliverySuccess(item, now);
                 totalDelivered.incrementAndGet();
@@ -307,6 +319,19 @@ public class WebhookOutboxService {
         item.setLastError(null);
         item.setNextRetryAt(clock.instant());
         return outboxRepo.save(item);
+    }
+
+    private String extractTraceparent(String payloadJson) {
+        if (payloadJson == null || !payloadJson.contains("traceparent")) {
+            return null;
+        }
+        try {
+            var node = objectMapper.readTree(payloadJson);
+            String tp = node.path("traceparent").asText("");
+            return tp.isBlank() ? null : tp;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private String serialize(Object obj) {
