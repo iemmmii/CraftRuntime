@@ -136,6 +136,7 @@ public class LlmGatewayService {
 
         String effectiveKey = resolveApiKey(authHeader);
 
+        long startNs = System.nanoTime();
         JsonNode response;
         boolean usedFallback = false;
         try {
@@ -157,6 +158,7 @@ public class LlmGatewayService {
                 throw primaryEx;
             }
         }
+        long latencyMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
 
         long promptTokens = 0;
         long completionTokens = 0;
@@ -166,6 +168,10 @@ public class LlmGatewayService {
             promptTokens = usage.path("prompt_tokens").asLong(0);
             completionTokens = usage.path("completion_tokens").asLong(0);
             cachedTokens = usage.path("prompt_tokens_details").path("cached_tokens").asLong(0);
+            if (cachedTokens == 0L) {
+                // DeepSeek / OpenAI-compatible top-level prompt cache hit fallback
+                cachedTokens = usage.path("prompt_cache_hit_tokens").asLong(0);
+            }
             promptTokenCounter.increment(promptTokens);
             completionTokenCounter.increment(completionTokens);
             cachedTokenCounter.increment(cachedTokens);
@@ -173,6 +179,7 @@ public class LlmGatewayService {
         }
 
         double estimatedCostUsd = estimateCostUsd(promptTokens, completionTokens, cachedTokens);
+        double cacheSavingsUsd = estimateCacheSavingsUsd(promptTokens, cachedTokens);
         return new ProxyResult(
                 response,
                 resolvedModel,
@@ -180,8 +187,17 @@ public class LlmGatewayService {
                 promptTokens,
                 completionTokens,
                 cachedTokens,
-                estimatedCostUsd
+                estimatedCostUsd,
+                cacheSavingsUsd,
+                latencyMs
         );
+    }
+
+    public double estimateCacheSavingsUsd(long promptTokens, long cachedTokens) {
+        long safeCached = Math.min(Math.max(0L, cachedTokens), Math.max(0L, promptTokens));
+        double deltaPerMillion = Math.max(0.0, props.getUncachedPromptCostPerMillion() - props.getCachedPromptCostPerMillion());
+        double saved = (safeCached / 1_000_000.0) * deltaPerMillion;
+        return Math.round(saved * 1_000_000.0) / 1_000_000.0;
     }
 
     public double estimateCostUsd(long promptTokens, long completionTokens, long cachedTokens) {
@@ -226,6 +242,20 @@ public class LlmGatewayService {
             long promptTokens,
             long completionTokens,
             long cachedTokens,
-            double estimatedCostUsd
-    ) {}
+            double estimatedCostUsd,
+            double cacheSavingsUsd,
+            long latencyMs
+    ) {
+        public ProxyResult(
+                JsonNode responseBody,
+                String resolvedModel,
+                boolean usedFallback,
+                long promptTokens,
+                long completionTokens,
+                long cachedTokens,
+                double estimatedCostUsd
+        ) {
+            this(responseBody, resolvedModel, usedFallback, promptTokens, completionTokens, cachedTokens, estimatedCostUsd, 0.0, 0L);
+        }
+    }
 }

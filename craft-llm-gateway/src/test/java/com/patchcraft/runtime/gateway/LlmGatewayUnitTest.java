@@ -85,4 +85,31 @@ class LlmGatewayUnitTest {
                 .isInstanceOf(BudgetExceededException.class);
         assertThat(tracker.getUsedTokens("task-restarted")).isEqualTo(2100);
     }
+
+    @Test
+    void extractsDeepSeekTopLevelPromptCacheHitTokensAndComputesCacheSavings() throws Exception {
+        LlmGatewayProperties props = new LlmGatewayProperties();
+        props.setUncachedPromptCostPerMillion(0.28);
+        props.setCachedPromptCostPerMillion(0.028);
+        props.setCompletionCostPerMillion(0.42);
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.fasterxml.jackson.databind.JsonNode fakeResp = mapper.readTree("""
+                {"id":"chatcmpl-ds","usage":{"prompt_tokens":10000,"completion_tokens":500,"prompt_cache_hit_tokens":8000}}
+                """);
+        LlmGatewayService svc = new LlmGatewayService(
+                props,
+                new RoleBasedModelRouter(props),
+                new TenantTokenBucketLimiter(60),
+                new TaskBudgetTracker(100_000),
+                (url, key, body) -> fakeResp,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry()
+        );
+        LlmGatewayService.ProxyResult res = svc.proxyChatCompletion(
+                "task-ds-cache", "tenant-ds", "executor", null, java.util.Map.of("model", "deepseek-chat")
+        );
+        assertThat(res.promptTokens()).isEqualTo(10_000L);
+        assertThat(res.cachedTokens()).isEqualTo(8_000L);
+        assertThat(res.cacheSavingsUsd()).isGreaterThan(0.0);
+        assertThat(res.latencyMs()).isGreaterThanOrEqualTo(0L);
+    }
 }

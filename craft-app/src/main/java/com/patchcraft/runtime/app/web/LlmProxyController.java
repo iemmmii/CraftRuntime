@@ -6,8 +6,10 @@ import com.patchcraft.runtime.common.exception.BudgetExceededException;
 import com.patchcraft.runtime.common.exception.TenantSuspendedException;
 import com.patchcraft.runtime.gateway.LlmGatewayProperties;
 import com.patchcraft.runtime.gateway.LlmGatewayService;
+import com.patchcraft.runtime.orchestrator.service.LlmUsageLedgerService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
+import org.slf4j.MDC;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -28,17 +30,20 @@ public class LlmProxyController {
     private final LlmGatewayProperties gatewayProperties;
     private final TaskOrchestrationService orchestrationService;
     private final TenantPolicyService tenantPolicyService;
+    private final LlmUsageLedgerService usageLedgerService;
 
     public LlmProxyController(
             LlmGatewayService gatewayService,
             LlmGatewayProperties gatewayProperties,
             TaskOrchestrationService orchestrationService,
-            TenantPolicyService tenantPolicyService
+            TenantPolicyService tenantPolicyService,
+            LlmUsageLedgerService usageLedgerService
     ) {
         this.gatewayService = gatewayService;
         this.gatewayProperties = gatewayProperties;
         this.orchestrationService = orchestrationService;
         this.tenantPolicyService = tenantPolicyService;
+        this.usageLedgerService = usageLedgerService;
     }
 
     @GetMapping("/models")
@@ -112,11 +117,31 @@ public class LlmProxyController {
                 orchestrationService.recordTokenUsage(taskId, totalTokens, result.estimatedCostUsd());
             }
         }
+        usageLedgerService.recordCall(
+                effectiveTenantId,
+                taskId,
+                agentRole,
+                requestedModel,
+                result.resolvedModel(),
+                result.promptTokens(),
+                result.completionTokens(),
+                result.cachedTokens(),
+                result.estimatedCostUsd(),
+                result.cacheSavingsUsd(),
+                result.latencyMs(),
+                result.usedFallback(),
+                MDC.get("traceId")
+        );
 
+        double cacheHitPct = result.promptTokens() > 0
+                ? (result.cachedTokens() * 100.0) / result.promptTokens()
+                : 0.0;
         return ResponseEntity.ok()
                 .header("X-Craft-Routed-Model", result.resolvedModel())
                 .header("X-Craft-Used-Fallback", String.valueOf(result.usedFallback()))
                 .header("X-Craft-Estimated-Cost-Usd", String.format("%.6f", result.estimatedCostUsd()))
+                .header("X-Craft-Cache-Hit-Pct", String.format("%.1f", cacheHitPct))
+                .header("X-Craft-Latency-Ms", String.valueOf(result.latencyMs()))
                 .body(result.responseBody());
     }
 }

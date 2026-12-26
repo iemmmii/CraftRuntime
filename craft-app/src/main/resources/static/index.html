@@ -167,7 +167,7 @@
         ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}${tagVal ? '&tag=' + encodeURIComponent(tagVal) : ''}${sortPrio ? '&sortByPriority=true' : ''}`
         : '/api/tasks';
 
-      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth] = await Promise.all([
+      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth, llmFinOps] = await Promise.all([
         fetch('/api/system/sandbox-pool').then(r => r.json()),
         fetch(taskUrl).then(r => r.json()),
         fetch('/api/approvals/pending').then(r => r.json()),
@@ -177,7 +177,8 @@
         fetch('/api/system/audit?size=8').then(r => r.ok ? r.json() : { content: [] }),
         fetch('/actuator/health').then(r => r.json()).catch(() => null),
         fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/usage`).then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('/api/system/gateway-health').then(r => r.ok ? r.json() : null).catch(() => null)
+        fetch('/api/system/gateway-health').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/llm-usage`).then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
       const drainDetail = healthResp?.components?.craftRuntime?.details?.draining;
       if (typeof drainDetail === 'boolean') {
@@ -195,19 +196,23 @@
         `Warm Idle: <strong>${pool.warmIdleCount}</strong> | Active: <strong>${pool.activeLeaseCount}/${pool.maxTotal}</strong> | ` +
         `Warm Hits: <strong>${pool.warmPoolHits}</strong> | Cold Starts: <strong>${pool.coldStarts}</strong> | Reaped: <strong>${pool.totalReaped}</strong>${extraKpi}`;
 
-      if (tenantUsage || gwHealth) {
+      if (tenantUsage || gwHealth || llmFinOps) {
         const burnPct = Math.min(100, Math.max(0, Number(tenantUsage?.monthlyBudgetBurnPct || 0)));
         const tagChips = tenantUsage?.topTags
           ? Object.entries(tenantUsage.topTags).map(([k, v]) => `<span class="pill" style="margin:2px 4px 0 0;">#${esc(k)} (${Number(v)})</span>`).join('')
           : '';
         const cbState = gwHealth ? esc(gwHealth.circuitBreakerState) : 'N/A';
         const cbClass = cbState === 'CLOSED' ? 'COMPLETED' : 'FAILED';
+        const finOpsRow = llmFinOps
+          ? `<div style="margin-top:6px;">FinOps Ledger (V8): Calls <strong>${Number(llmFinOps.totalCalls || 0)}</strong> | KV-Cache <strong>${Number(llmFinOps.cacheHitRatePct || 0).toFixed(1)}%</strong> | Saved <strong>$${Number(llmFinOps.totalCacheSavingsUsd || 0).toFixed(5)}</strong> | LLM P95 <strong>${Number(llmFinOps.p95LatencyMs || 0)}ms</strong></div>`
+          : '';
         document.getElementById('tenantUsageBox').innerHTML =
           `<div>Tenant: <strong>${esc(tenantUsage?.tenantId || activeTenant)}</strong> (` +
           `Tier: <strong>${esc(tenantUsage?.planTier || 'DEFAULT')}</strong>) | Active: <strong>${Number(tenantUsage?.activeTasks || 0)}/${Number(tenantUsage?.maxActiveTasks || 0)}</strong></div>` +
           `<div style="margin-top:4px;">Completion: <strong>${Number(tenantUsage?.completionRatePct || 0).toFixed(1)}%</strong> | P95: <strong>${Number(tenantUsage?.p95DurationMs || 0)}ms</strong> | Spend: <strong>$${Number(tenantUsage?.totalCostUsd || 0).toFixed(4)}</strong> (${burnPct.toFixed(1)}% burn)</div>` +
           `<div class="progress-wrap"><div class="progress-fill" style="width:${burnPct}%"></div></div>` +
-          `<div style="margin-top:6px;">LLM Gateway CB: <span class="pill ${cbClass}">${cbState}</span> | Reqs: <strong>${Number(gwHealth?.totalRequests || 0)}</strong> | Fallbacks: <strong>${Number(gwHealth?.fallbackCalls || 0)}</strong></div>` +
+          `<div style="margin-top:6px;">LLM Gateway CB: <span class="pill ${cbClass}">${cbState}</span> | Reqs: <strong>${Number(gwHealth?.totalRequests || 0)}</strong> | Fallbacks: <strong>${Number(gwHealth?.totalFallbacks || 0)}</strong></div>` +
+          finOpsRow +
           (tagChips ? `<div style="margin-top:6px;">Top Tags: ${tagChips}</div>` : '');
       }
 

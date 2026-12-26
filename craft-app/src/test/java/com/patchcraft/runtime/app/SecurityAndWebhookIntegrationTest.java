@@ -5,6 +5,7 @@ import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.JwtTokenService;
 import com.patchcraft.runtime.app.security.TenantAuthFilter;
 import com.patchcraft.runtime.app.web.GitHubWebhookController;
+import com.patchcraft.runtime.gateway.LlmGatewayProperties;
 import com.patchcraft.runtime.common.contract.AgentEvent;
 import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.TaskStatus;
@@ -53,6 +54,7 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired TelemetryMaintenanceService telemetryService;
     @Autowired TenantPolicyService tenantPolicyService;
     @Autowired TenantApiKeyRepository apiKeyRepository;
+    @Autowired LlmGatewayProperties llmGatewayProperties;
 
     @AfterEach
     void tearDown() {
@@ -879,13 +881,94 @@ class SecurityAndWebhookIntegrationTest {
                             org.hamcrest.Matchers.allOf(
                                     org.hamcrest.Matchers.containsString("Batch Cancel Tag"),
                                     org.hamcrest.Matchers.containsString("Tenant Governance"),
-                                    org.hamcrest.Matchers.containsString("sortByPriority")
+                                    org.hamcrest.Matchers.containsString("sortByPriority"),
+                                    org.hamcrest.Matchers.containsString("/llm-usage")
                             )
                     ));
         } finally {
             if (taskA1 != null) orchestrationService.cancelTask(taskA1);
             if (taskA2 != null) orchestrationService.cancelTask(taskA2);
             if (taskB1 != null) orchestrationService.cancelTask(taskB1);
+        }
+    }
+
+    @Test
+    void flywayV8LlmFinOpsLedgerPersistsRoleModelBreakdownCacheSavingsAndEnforcesTenantIsolation() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String tenantFin = "tenant-finops-v8";
+        String userToken = jwtTokenService.issueToken(tenantFin, "fin-dev", Set.of("USER"), Duration.ofMinutes(5));
+        String otherToken = jwtTokenService.issueToken("tenant-other-v8", "eve", Set.of("USER"), Duration.ofMinutes(5));
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+
+        com.sun.net.httpserver.HttpServer mockUpstream =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        mockUpstream.createContext("/v1/chat/completions", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] resp = """
+                    {"id":"chatcmpl-v8","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10000,"completion_tokens":500,"prompt_cache_hit_tokens":8000}}
+                    """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockUpstream.start();
+        String origUpstream = llmGatewayProperties.getUpstreamBaseUrl();
+        llmGatewayProperties.setUpstreamBaseUrl("http://127.0.0.1:" + mockUpstream.getAddress().getPort() + "/v1");
+
+        try {
+            // 1. Proxied calls for executor & subagent roles populate V8 llm_usage_ledger
+            mockMvc.perform(post("/v1/chat/completions")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .header("X-Agent-Role", "executor")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"model": "deepseek-chat", "messages": [{"role": "user", "content": "fix lock"}]}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("X-Craft-Cache-Hit-Pct", "80.0"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().exists("X-Craft-Latency-Ms"));
+
+            mockMvc.perform(post("/v1/chat/completions")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .header("X-Agent-Role", "subagent")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"model": "deepseek-chat", "messages": [{"role": "user", "content": "scan repo"}]}
+                                    """))
+                    .andExpect(status().isOk());
+
+            // 2. Tenant-scoped FinOps report returns exact calls, role/model breakdowns, 80.0% KV-Cache hit, and USD cache savings
+            mockMvc.perform(get("/api/tenants/{id}/llm-usage", tenantFin)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.scope").value("tenant:" + tenantFin))
+                    .andExpect(jsonPath("$.totalCalls").value(2))
+                    .andExpect(jsonPath("$.totalPromptTokens").value(20000))
+                    .andExpect(jsonPath("$.totalCachedTokens").value(16000))
+                    .andExpect(jsonPath("$.cacheHitRatePct").value(80.0))
+                    .andExpect(jsonPath("$.totalCacheSavingsUsd").value(org.hamcrest.Matchers.greaterThan(0.0)))
+                    .andExpect(jsonPath("$.byRole.executor.calls").value(1))
+                    .andExpect(jsonPath("$.byRole.subagent.calls").value(1))
+                    .andExpect(jsonPath("$.p95LatencyMs").isNumber());
+
+            // 3. Cross-tenant IDOR on /llm-usage -> 403; non-admin on /api/system/llm-usage -> 403; admin -> 200
+            mockMvc.perform(get("/api/tenants/{id}/llm-usage", tenantFin)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(get("/api/system/llm-usage")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(get("/api/system/llm-usage")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.scope").value("global"))
+                    .andExpect(jsonPath("$.totalCalls").value(org.hamcrest.Matchers.greaterThanOrEqualTo(2)));
+        } finally {
+            llmGatewayProperties.setUpstreamBaseUrl(origUpstream);
+            mockUpstream.stop(0);
         }
     }
 }

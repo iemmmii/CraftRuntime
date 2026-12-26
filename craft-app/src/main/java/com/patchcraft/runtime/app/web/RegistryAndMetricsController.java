@@ -7,6 +7,7 @@ import com.patchcraft.runtime.orchestrator.entity.AuditLogEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
+import com.patchcraft.runtime.orchestrator.service.LlmUsageLedgerService;
 import com.patchcraft.runtime.orchestrator.service.SystemAnalyticsSnapshot;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
@@ -37,6 +38,7 @@ public class RegistryAndMetricsController {
     private final TenantPolicyService tenantPolicyService;
     private final TelemetryMaintenanceService telemetryService;
     private final TenantApiKeyService apiKeyService;
+    private final LlmUsageLedgerService llmUsageLedgerService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -48,7 +50,8 @@ public class RegistryAndMetricsController {
             DrainStateManager drainStateManager,
             TenantPolicyService tenantPolicyService,
             TelemetryMaintenanceService telemetryService,
-            TenantApiKeyService apiKeyService
+            TenantApiKeyService apiKeyService,
+            LlmUsageLedgerService llmUsageLedgerService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -60,6 +63,7 @@ public class RegistryAndMetricsController {
         this.tenantPolicyService = tenantPolicyService;
         this.telemetryService = telemetryService;
         this.apiKeyService = apiKeyService;
+        this.llmUsageLedgerService = llmUsageLedgerService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -157,6 +161,22 @@ public class RegistryAndMetricsController {
     public TenantUsageSnapshot tenantUsage(@PathVariable String tenantId) {
         TenantContext.assertTenantAccess(tenantId);
         return orchestrationService.getTenantUsage(tenantId);
+    }
+
+    @GetMapping("/api/tenants/{tenantId}/llm-usage")
+    public LlmUsageLedgerService.FinOpsReport tenantLlmUsage(@PathVariable String tenantId) {
+        TenantContext.assertTenantAccess(tenantId);
+        return llmUsageLedgerService.getTenantReport(tenantId);
+    }
+
+    @GetMapping("/api/system/llm-usage")
+    public LlmUsageLedgerService.FinOpsReport globalLlmUsage() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect global LLM FinOps usage");
+            }
+        });
+        return llmUsageLedgerService.getGlobalReport();
     }
 
     @GetMapping("/api/system/audit")
