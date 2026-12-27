@@ -39,5 +39,10 @@ public interface WebhookOutboxRepository extends JpaRepository<WebhookOutboxEnti
 
     List<WebhookOutboxEntity> findTop20ByOrderByCreatedAtDesc();
 
+    List<WebhookOutboxEntity> findByStatusOrderByCreatedAtAsc(
+            WebhookOutboxStatus status,
+            org.springframework.data.domain.Pageable pageable
+    );
+
     long countByStatus(WebhookOutboxStatus status);
 }

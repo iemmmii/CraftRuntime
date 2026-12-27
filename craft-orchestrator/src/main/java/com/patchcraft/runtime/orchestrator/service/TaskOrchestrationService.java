@@ -229,6 +229,29 @@ public class TaskOrchestrationService {
             List<String> tags,
             boolean queueIfPoolFull
     ) {
+        return submitTask(
+                tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl,
+                primaryModel, policy, callbackUrl, idempotencyKey, priority, tags,
+                queueIfPoolFull, null, null
+        );
+    }
+
+    public AgentTaskEntity submitTask(
+            String tenantId,
+            String repoUrl,
+            String problemStatement,
+            Long tokenBudget,
+            String llmProxyBaseUrl,
+            String primaryModel,
+            PolicyConfig policy,
+            String callbackUrl,
+            String idempotencyKey,
+            Integer priority,
+            List<String> tags,
+            boolean queueIfPoolFull,
+            Integer maxRetries,
+            Integer timeoutSeconds
+    ) {
         String cleanCallback = (callbackUrl != null && !callbackUrl.isBlank()) ? callbackUrl.trim() : null;
         if (cleanCallback != null) {
             webhookOutboxService.validateCallbackUrl(cleanCallback);
@@ -237,6 +260,14 @@ public class TaskOrchestrationService {
         int effectivePriority = priority == null ? 5 : priority;
         if (effectivePriority < 1 || effectivePriority > 10) {
             throw new IllegalArgumentException("priority must be between 1 (highest) and 10 (lowest)");
+        }
+        int effectiveMaxRetries = maxRetries == null ? 0 : maxRetries;
+        if (effectiveMaxRetries < 0 || effectiveMaxRetries > 3) {
+            throw new IllegalArgumentException("maxRetries must be between 0 and 3");
+        }
+        int effectiveTimeoutSeconds = timeoutSeconds == null ? 1800 : timeoutSeconds;
+        if (effectiveTimeoutSeconds < 60 || effectiveTimeoutSeconds > 7200) {
+            throw new IllegalArgumentException("timeoutSeconds must be between 60 and 7200");
         }
         String normalizedTagsCsv = normalizeTagsCsv(tags);
 
@@ -268,6 +299,9 @@ public class TaskOrchestrationService {
                 t.setTokenBudget(approvedBudget);
                 t.setPriority(effectivePriority);
                 t.setTagsCsv(normalizedTagsCsv);
+                t.setMaxRetries(effectiveMaxRetries);
+                t.setRetryCount(0);
+                t.setTimeoutSeconds(effectiveTimeoutSeconds);
                 return taskRepo.saveAndFlush(t);
             });
         } catch (DataIntegrityViolationException dupEx) {
@@ -455,6 +489,14 @@ public class TaskOrchestrationService {
                 applyMetricsFromPayload(task, payload);
                 if (!task.getStatus().isTerminal()) {
                     transition(task, TaskStatus.FAILED);
+                    Object reasonObj = payload.get("reason");
+                    if (reasonObj == null) {
+                        reasonObj = payload.get("exit_status");
+                    }
+                    if (reasonObj != null) {
+                        String rStr = reasonObj.toString();
+                        task.setFailureReason(rStr.length() > 500 ? rStr.substring(0, 500) : rStr);
+                    }
                     requiresEntitySave = true;
                     releaseTaskSandbox(task, false);
                     webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FAILED.name(), payload);
@@ -975,11 +1017,15 @@ public class TaskOrchestrationService {
                 orig.getCallbackUrl(),
                 null,
                 orig.getPriority(),
-                origTags
+                origTags,
+                false,
+                orig.getMaxRetries(),
+                orig.getTimeoutSeconds()
         );
         return requiresNewTx.execute(status -> {
             AgentTaskEntity fresh = requireTask(created.getTaskId());
             fresh.setParentTaskId(orig.getTaskId());
+            fresh.setRetryCount(orig.getRetryCount() + 1);
             return taskRepo.saveAndFlush(fresh);
         });
     }
@@ -1296,47 +1342,101 @@ public class TaskOrchestrationService {
 
     /**
      * Stuck-Task OOM Watchdog: reaps active tasks (`ALLOCATING`, `RUNNING`, `RESUMING`) whose worker
-     * went silent beyond `staleTaskTimeoutMinutes`, destroys their sandbox container (no recycling),
-     * evicts budget tracker cache, and enqueues an atomic `TASK_FAILED` outbox callback.
+     * went silent beyond their per-task SLA `timeoutSeconds` (bounded by `staleTaskTimeoutMinutes`),
+     * destroys their sandbox container (no recycling), records `failureReason`, enqueues an atomic
+     * `TASK_FAILED` outbox callback, and automatically spawns a linked retry child when `retryCount < maxRetries`.
      */
     public int recoverStaleActiveTasks() {
-        Instant cutoff = clock.instant().minus(Duration.ofMinutes(staleTaskTimeoutMinutes));
-        List<AgentTaskEntity> stale = readOnlyTx.execute(
-                s -> taskRepo.findByStatusInAndUpdatedAtBefore(WATCHDOG_RECOVERABLE_STATUSES, cutoff));
-        if (stale == null || stale.isEmpty()) {
+        Instant now = clock.instant();
+        long globalTimeoutSec = Math.max(60L, staleTaskTimeoutMinutes * 60L);
+        List<AgentTaskEntity> active = readOnlyTx.execute(
+                s -> taskRepo.findByStatusIn(WATCHDOG_RECOVERABLE_STATUSES));
+        if (active == null || active.isEmpty()) {
             return 0;
         }
         int recovered = 0;
-        for (AgentTaskEntity candidate : stale) {
-            Boolean didRecover;
+        for (AgentTaskEntity candidate : active) {
+            long effectiveTimeoutSec = Math.min(globalTimeoutSec, Math.max(60L, candidate.getTimeoutSeconds()));
+            Instant taskCutoff = now.minusSeconds(effectiveTimeoutSec);
+            if (!candidate.getUpdatedAt().isBefore(taskCutoff)) {
+                continue;
+            }
+            AgentTaskEntity reapedEntity;
             try {
-                didRecover = requiresNewTx.execute(status -> {
+                reapedEntity = requiresNewTx.execute(status -> {
                     Optional<AgentTaskEntity> freshOpt = taskRepo.findById(candidate.getTaskId());
                     if (freshOpt.isEmpty()) {
-                        return false;
+                        return null;
                     }
                     AgentTaskEntity fresh = freshOpt.get();
+                    long freshTimeoutSec = Math.min(globalTimeoutSec, Math.max(60L, fresh.getTimeoutSeconds()));
                     if (!WATCHDOG_RECOVERABLE_STATUSES.contains(fresh.getStatus())
-                            || !fresh.getUpdatedAt().isBefore(cutoff)) {
-                        return false;
+                            || !fresh.getUpdatedAt().isBefore(now.minusSeconds(freshTimeoutSec))) {
+                        return null;
                     }
                     transition(fresh, TaskStatus.FAILED);
+                    fresh.setFailureReason("WATCHDOG_STALE_TASK_TIMEOUT");
                     taskRepo.saveAndFlush(fresh);
                     webhookOutboxService.enqueueWithinTransaction(
                             fresh,
                             "TASK_FAILED",
-                            Map.of("reason", "WATCHDOG_STALE_TASK_TIMEOUT", "timeout_minutes", staleTaskTimeoutMinutes)
+                            Map.of(
+                                    "reason", "WATCHDOG_STALE_TASK_TIMEOUT",
+                                    "timeout_seconds", freshTimeoutSec,
+                                    "will_auto_retry", fresh.getRetryCount() < fresh.getMaxRetries()
+                            )
                     );
-                    return true;
+                    return fresh;
                 });
             } catch (ConcurrencyFailureException ignored) {
                 // Another replica concurrently updated or recovered this task; skip safely and continue sweep
                 continue;
             }
-            if (Boolean.TRUE.equals(didRecover)) {
+            if (reapedEntity != null) {
                 releaseTaskSandbox(candidate, false);
                 eventPublisher.publishEvent(new TaskTerminalEvent(candidate.getTaskId(), TaskStatus.FAILED));
                 recovered++;
+
+                if (reapedEntity.getRetryCount() < reapedEntity.getMaxRetries()) {
+                    try {
+                        List<String> autoTags = new ArrayList<>();
+                        if (reapedEntity.getTagsCsv() != null && !reapedEntity.getTagsCsv().isBlank()) {
+                            for (String tk : reapedEntity.getTagsCsv().split(",")) {
+                                String clean = tk.trim();
+                                if (!clean.isEmpty()) {
+                                    autoTags.add(clean);
+                                }
+                            }
+                        }
+                        if (!autoTags.contains("auto-retry") && autoTags.size() < 8) {
+                            autoTags.add("auto-retry");
+                        }
+                        AgentTaskEntity child = submitTask(
+                                reapedEntity.getTenantId(),
+                                reapedEntity.getRepoUrl(),
+                                reapedEntity.getProblemStatement(),
+                                reapedEntity.getTokenBudget(),
+                                null,
+                                null,
+                                null,
+                                reapedEntity.getCallbackUrl(),
+                                null,
+                                reapedEntity.getPriority(),
+                                autoTags,
+                                true,
+                                reapedEntity.getMaxRetries(),
+                                reapedEntity.getTimeoutSeconds()
+                        );
+                        requiresNewTx.executeWithoutResult(status -> {
+                            AgentTaskEntity freshChild = requireTask(child.getTaskId());
+                            freshChild.setParentTaskId(reapedEntity.getTaskId());
+                            freshChild.setRetryCount(reapedEntity.getRetryCount() + 1);
+                            taskRepo.saveAndFlush(freshChild);
+                        });
+                    } catch (RuntimeException ignoredAutoRetry) {
+                        // Tenant suspended / over monthly budget: fail gracefully without aborting watchdog sweep
+                    }
+                }
             }
         }
         return recovered;

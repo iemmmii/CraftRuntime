@@ -12,7 +12,9 @@ import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
+import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.repository.TenantApiKeyRepository;
+import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
@@ -55,6 +57,8 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired TelemetryMaintenanceService telemetryService;
     @Autowired TenantPolicyService tenantPolicyService;
     @Autowired TenantApiKeyRepository apiKeyRepository;
+    @Autowired AgentTaskRepository taskRepository;
+    @Autowired WebhookOutboxRepository outboxRepository;
     @Autowired LlmGatewayProperties llmGatewayProperties;
     @Autowired WarmSandboxPool sandboxPool;
 
@@ -1252,6 +1256,113 @@ class SecurityAndWebhookIntegrationTest {
             for (String fid : fillerTaskIds) {
                 orchestrationService.cancelTask(fid);
             }
+        }
+    }
+
+    @Test
+    void flywayV9PerTaskSlaTimeoutAutoRetriesOnceBatchReplaysDeadLettersAndServesConsoleV3() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String userToken = jwtTokenService.issueToken("tenant-sla-v9", "sre-dev", Set.of("USER"), Duration.ofMinutes(5));
+
+        String origTaskId = null;
+        String autoChildId = null;
+        try {
+            // Invalid maxRetries > 3 or timeoutSeconds < 60 rejected with 400
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-sla-v9", "problemStatement": "Bad retry", "maxRetries": 9}
+                                    """))
+                    .andExpect(status().isBadRequest());
+            mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-sla-v9", "problemStatement": "Bad timeout", "timeoutSeconds": 10}
+                                    """))
+                    .andExpect(status().isBadRequest());
+
+            // 1. Submit task with maxRetries=1 and short per-task SLA timeoutSeconds=60
+            MvcResult created = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-sla-v9", "problemStatement": "Fix flaky lock", "maxRetries": 1, "timeoutSeconds": 60, "priority": 2, "tags": ["sla"]}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.maxRetries").value(1))
+                    .andExpect(jsonPath("$.retryCount").value(0))
+                    .andExpect(jsonPath("$.timeoutSeconds").value(60))
+                    .andReturn();
+            origTaskId = objectMapper.readTree(created.getResponse().getContentAsString()).get("taskId").asText();
+
+            // 2. Advance clock by 90s (> 60s per-task SLA, even though global watchdog default is 15 min) -> reaped + auto-retried!
+            orchestrationService.setClock(Clock.fixed(Instant.now().plusSeconds(90), ZoneOffset.UTC));
+            int reaped1 = orchestrationService.recoverStaleActiveTasks();
+            assertThat(reaped1).isGreaterThanOrEqualTo(1);
+
+            AgentTaskEntity failedOrig = orchestrationService.getTask(origTaskId);
+            assertThat(failedOrig.getStatus()).isEqualTo(TaskStatus.FAILED);
+            assertThat(failedOrig.getFailureReason()).isEqualTo("WATCHDOG_STALE_TASK_TIMEOUT");
+
+            var children = taskRepository.findByParentTaskIdOrderByCreatedAtAsc(origTaskId);
+            assertThat(children).hasSize(1);
+            AgentTaskEntity child = children.get(0);
+            autoChildId = child.getTaskId();
+            assertThat(child.getRetryCount()).isEqualTo(1);
+            assertThat(child.getMaxRetries()).isEqualTo(1);
+            assertThat(child.getPriority()).isEqualTo(2);
+            assertThat(child.getTagsCsv()).contains("sla").contains("auto-retry");
+
+            // 3. Advancing clock another 120s reaps the auto-retried child WITHOUT spawning a 3rd task (retryCount == maxRetries)!
+            orchestrationService.setClock(Clock.fixed(Instant.now().plusSeconds(210), ZoneOffset.UTC));
+            orchestrationService.recoverStaleActiveTasks();
+            assertThat(orchestrationService.getTask(autoChildId).getStatus()).isEqualTo(TaskStatus.FAILED);
+            assertThat(taskRepository.findByParentTaskIdOrderByCreatedAtAsc(autoChildId)).isEmpty();
+
+            // 4. Batch Dead-Letter Outbox Replay: non-admin -> 403, admin -> replays seeded DEAD_LETTER rows cleanly
+            var dlq = new com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity();
+            dlq.setTaskId(origTaskId);
+            dlq.setEventType("TASK_FAILED_DLQ_TEST");
+            dlq.setTargetUrl("http://127.0.0.1:9999/hook");
+            dlq.setPayloadJson("{\"task_id\":\"" + origTaskId + "\"}");
+            dlq.setStatus(com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus.DEAD_LETTER);
+            dlq.setRetryCount(5);
+            dlq.setMaxRetries(5);
+            dlq.setCreatedAt(Instant.now());
+            dlq.setNextRetryAt(Instant.now());
+            var savedDlq = outboxRepository.saveAndFlush(dlq);
+
+            mockMvc.perform(post("/api/system/outbox/replay-all-dead-letters")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(post("/api/system/outbox/replay-all-dead-letters")
+                            .param("limit", "50")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.replayedCount").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+            assertThat(outboxRepository.findById(savedDlq.getId()).orElseThrow().getStatus())
+                    .isEqualTo(com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus.PENDING);
+
+            // 5. Web Console v3 exposes Priority Queue, Promote Queue, Replay All DLQ, Retry & Event Filter UI!
+            mockMvc.perform(get("/index.html"))
+                    .andExpect(status().isOk())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(
+                            org.hamcrest.Matchers.allOf(
+                                    org.hamcrest.Matchers.containsString("Priority Waiting Queue"),
+                                    org.hamcrest.Matchers.containsString("Promote Queue"),
+                                    org.hamcrest.Matchers.containsString("Replay All DLQ"),
+                                    org.hamcrest.Matchers.containsString("eventTypeFilter"),
+                                    org.hamcrest.Matchers.containsString("queueIfPoolFull")
+                            )
+                    ));
+        } finally {
+            orchestrationService.setClock(Clock.systemUTC());
+            if (origTaskId != null) orchestrationService.cancelTask(origTaskId);
+            if (autoChildId != null) orchestrationService.cancelTask(autoChildId);
         }
     }
 }

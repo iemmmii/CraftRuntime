@@ -68,6 +68,18 @@ public class AgentTaskEntity {
     @Column(name = "tags_csv", length = 256)
     private String tagsCsv;
 
+    @Column(name = "max_retries", nullable = false)
+    private int maxRetries = 0;
+
+    @Column(name = "retry_count", nullable = false)
+    private int retryCount = 0;
+
+    @Column(name = "timeout_seconds", nullable = false)
+    private int timeoutSeconds = 1800;
+
+    @Column(name = "failure_reason", length = 512)
+    private String failureReason;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -122,6 +134,14 @@ public class AgentTaskEntity {
     public void setPriority(int priority) { this.priority = priority; }
     public String getTagsCsv() { return tagsCsv; }
     public void setTagsCsv(String tagsCsv) { this.tagsCsv = tagsCsv; }
+    public int getMaxRetries() { return maxRetries; }
+    public void setMaxRetries(int maxRetries) { this.maxRetries = maxRetries; }
+    public int getRetryCount() { return retryCount; }
+    public void setRetryCount(int retryCount) { this.retryCount = retryCount; }
+    public int getTimeoutSeconds() { return timeoutSeconds; }
+    public void setTimeoutSeconds(int timeoutSeconds) { this.timeoutSeconds = timeoutSeconds; }
+    public String getFailureReason() { return failureReason; }
+    public void setFailureReason(String failureReason) { this.failureReason = failureReason; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

@@ -321,6 +321,33 @@ public class WebhookOutboxService {
         return outboxRepo.save(item);
     }
 
+    public record BatchReplayResult(int replayedCount, List<Long> replayedIds) {}
+
+    /**
+     * Operator batch redrive: resets up to `limit` DEAD_LETTER outbox rows back to PENDING for immediate retry.
+     */
+    @Transactional
+    public BatchReplayResult replayAllDeadLetters(int limit) {
+        int safeLimit = Math.min(200, Math.max(1, limit));
+        List<WebhookOutboxEntity> deadLetters = outboxRepo.findByStatusOrderByCreatedAtAsc(
+                WebhookOutboxStatus.DEAD_LETTER,
+                org.springframework.data.domain.PageRequest.of(0, safeLimit)
+        );
+        Instant now = clock.instant();
+        List<Long> replayedIds = new java.util.ArrayList<>();
+        for (WebhookOutboxEntity item : deadLetters) {
+            item.setStatus(WebhookOutboxStatus.PENDING);
+            item.setRetryCount(0);
+            item.setLastError(null);
+            item.setNextRetryAt(now);
+            outboxRepo.save(item);
+            if (item.getId() != null) {
+                replayedIds.add(item.getId());
+            }
+        }
+        return new BatchReplayResult(deadLetters.size(), replayedIds);
+    }
+
     private String extractTraceparent(String payloadJson) {
         if (payloadJson == null || !payloadJson.contains("traceparent")) {
             return null;

@@ -72,7 +72,8 @@ class ContractAndSchemaParityTest {
                 "db/migration/V5__tenant_policy.sql",
                 "db/migration/V6__tenant_api_key.sql",
                 "db/migration/V7__task_priority_and_tags.sql",
-                "db/migration/V8__llm_usage_ledger.sql"
+                "db/migration/V8__llm_usage_ledger.sql",
+                "db/migration/V9__task_retry_and_sla.sql"
         }) {
             String sql = new ClassPathResource(migration).getContentAsString(StandardCharsets.UTF_8);
             assertThat(forbiddenNonMySqlType.matcher(sql).find())

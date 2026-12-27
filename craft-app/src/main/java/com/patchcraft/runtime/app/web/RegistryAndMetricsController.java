@@ -128,6 +128,26 @@ public class RegistryAndMetricsController {
         return replayed;
     }
 
+    @PostMapping("/api/system/outbox/replay-all-dead-letters")
+    public WebhookOutboxService.BatchReplayResult replayAllOutboxDeadLetters(
+            @RequestParam(defaultValue = "50") int limit
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to batch replay dead-letter outbox entries");
+            }
+        });
+        WebhookOutboxService.BatchReplayResult res = outboxService.replayAllDeadLetters(limit);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "OUTBOX_BATCH_REPLAYED",
+                "dead_letters",
+                Map.of("replayed_count", res.replayedCount(), "limit", limit)
+        );
+        return res;
+    }
+
     @GetMapping("/api/system/analytics")
     public SystemAnalyticsSnapshot systemAnalytics() {
         TenantContext.current().ifPresent(principal -> {
