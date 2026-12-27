@@ -1323,6 +1323,76 @@ public class TaskOrchestrationService {
         );
     }
 
+    public record AdmissionCheckResult(
+            String decision,
+            int httpStatus,
+            String reason,
+            String planTier,
+            long activeTasks,
+            int maxActiveTasks,
+            long approvedTokenBudget,
+            double tenantMonthlyCostUsd,
+            double monthlyBudgetUsd,
+            boolean poolHasCapacity
+    ) {}
+
+    /**
+     * Side-effect-free admission pre-flight simulator evaluating drain mode, tenant policy
+     * (suspension, model whitelist, concurrency quota, monthly USD cap, per-task token cap),
+     * and warm sandbox pool capacity without mutating DB state or borrowing containers.
+     */
+    @Transactional(readOnly = true)
+    public AdmissionCheckResult simulateTaskAdmission(
+            String tenantId,
+            Long requestedTokenBudget,
+            String primaryModel,
+            boolean queueIfPoolFull,
+            boolean nodeDraining
+    ) {
+        TenantPolicyService.EffectiveTenantPolicy policy = tenantPolicyService.getEffectivePolicy(tenantId);
+        long activeCount = taskRepo.countByTenantIdAndStatusIn(tenantId, ACTIVE_STATUSES);
+        double spentUsd = taskRepo.sumCostUsdByTenantId(tenantId);
+        boolean poolHasCap = sandboxPool.hasAvailableCapacity();
+        long candidateBudget = (requestedTokenBudget != null && requestedTokenBudget > 0)
+                ? requestedTokenBudget
+                : Math.min(120_000L, policy.maxTokenBudgetPerTask());
+        String resolvedModel = (primaryModel != null && !primaryModel.isBlank()) ? primaryModel : defaultPrimaryModel;
+
+        if (nodeDraining) {
+            return new AdmissionCheckResult("REJECTED", 503, "NODE_DRAINING", policy.planTier(),
+                    activeCount, policy.maxActiveTasks(), 0L, spentUsd, policy.monthlyBudgetUsd(), poolHasCap);
+        }
+        if (!policy.enabled()) {
+            return new AdmissionCheckResult("REJECTED", 403, "TENANT_SUSPENDED", policy.planTier(),
+                    activeCount, policy.maxActiveTasks(), 0L, spentUsd, policy.monthlyBudgetUsd(), poolHasCap);
+        }
+        if (!policy.isModelAllowed(resolvedModel)) {
+            return new AdmissionCheckResult("REJECTED", 403, "MODEL_NOT_ALLOWED", policy.planTier(),
+                    activeCount, policy.maxActiveTasks(), 0L, spentUsd, policy.monthlyBudgetUsd(), poolHasCap);
+        }
+        if (activeCount >= policy.maxActiveTasks()) {
+            return new AdmissionCheckResult("REJECTED", 429, "TENANT_CONCURRENCY_QUOTA_EXCEEDED", policy.planTier(),
+                    activeCount, policy.maxActiveTasks(), 0L, spentUsd, policy.monthlyBudgetUsd(), poolHasCap);
+        }
+        if (policy.monthlyBudgetUsd() > 0.0 && spentUsd >= policy.monthlyBudgetUsd()) {
+            return new AdmissionCheckResult("REJECTED", 402, "MONTHLY_BUDGET_EXCEEDED", policy.planTier(),
+                    activeCount, policy.maxActiveTasks(), 0L, spentUsd, policy.monthlyBudgetUsd(), poolHasCap);
+        }
+        if (requestedTokenBudget != null && requestedTokenBudget > policy.maxTokenBudgetPerTask()) {
+            return new AdmissionCheckResult("REJECTED", 400, "TOKEN_BUDGET_EXCEEDS_POLICY_CAP", policy.planTier(),
+                    activeCount, policy.maxActiveTasks(), 0L, spentUsd, policy.monthlyBudgetUsd(), poolHasCap);
+        }
+        if (!poolHasCap) {
+            return queueIfPoolFull
+                    ? new AdmissionCheckResult("QUEUED_PENDING", 202, "POOL_FULL_WILL_QUEUE", policy.planTier(),
+                            activeCount, policy.maxActiveTasks(), candidateBudget, spentUsd, policy.monthlyBudgetUsd(), false)
+                    : new AdmissionCheckResult("REJECTED", 503, "SANDBOX_POOL_EXHAUSTED", policy.planTier(),
+                            activeCount, policy.maxActiveTasks(), 0L, spentUsd, policy.monthlyBudgetUsd(), false);
+        }
+        return new AdmissionCheckResult("ADMITTED_IMMEDIATELY", 200, "OK", policy.planTier(),
+                activeCount, policy.maxActiveTasks(), candidateBudget, spentUsd, policy.monthlyBudgetUsd(), true);
+    }
+
     private long enforceTenantGovernance(String tenantId, Long requestedTokenBudget, String primaryModel) {
         TenantPolicyService.EffectiveTenantPolicy policy = tenantPolicyService.getEffectivePolicy(tenantId);
         if (!policy.enabled()) {

@@ -277,6 +277,8 @@
           (active ? ` <button class="reject" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); cancelTask('${esc(t.taskId)}')">Cancel</button>` : '') +
           (retryable ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); retryTask('${esc(t.taskId)}')">Retry</button>` : '') +
           ` <a class="nav-link" style="margin:0 0 0 6px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/bundle" target="_blank" onclick="event.stopPropagation();">Bundle</a>` +
+          ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/lineage" target="_blank" onclick="event.stopPropagation();">Lineage</a>` +
+          ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/events/export" target="_blank" onclick="event.stopPropagation();">NDJSON</a>` +
           `</div>` +
           `<div style="font-size:12px; color:var(--muted);">Tokens: ${t.tokenUsed.toLocaleString()} / ${t.tokenBudget.toLocaleString()} (${pct}%) | Sandbox: ${esc(t.containerId || '-')}${retryMeta}</div>` +
           failInfo +

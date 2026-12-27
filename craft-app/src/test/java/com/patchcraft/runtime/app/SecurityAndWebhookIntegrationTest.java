@@ -1414,9 +1414,12 @@ class SecurityAndWebhookIntegrationTest {
                     "1.0", taskId, 1L, 1, EventType.TASK_FINISHED, Instant.now(), null, Map.of("exit_status", "Submitted")
             ));
 
-            int delivered = outboxService.dispatchDueBatch();
-            assertThat(delivered).isGreaterThanOrEqualTo(1);
-            assertThat(gotBody.get()).contains(taskId);
+            outboxService.dispatchDueBatch();
+            long waitEnd = System.currentTimeMillis() + 3000;
+            while (gotBody.get() == null && System.currentTimeMillis() < waitEnd) {
+                Thread.sleep(25);
+            }
+            assertThat(gotBody.get()).isNotNull().contains(taskId);
             String expectedCustomSig = WebhookOutboxService.computeSignatureHeader(gotTs.get(), gotBody.get(), customSecret);
             assertThat(gotSig.get()).isEqualTo(expectedCustomSig);
 
@@ -1575,6 +1578,101 @@ class SecurityAndWebhookIntegrationTest {
             mockServer.stop(0);
             if (retryId != null) orchestrationService.cancelTask(retryId);
             if (rootId != null) orchestrationService.cancelTask(rootId);
+        }
+    }
+
+    @Test
+    void tenantAdmissionCheckDryRunSimulatesAllPolicyBranchesWithoutSideEffectsAndConsoleLinksExist() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String tenantAdm = "tenant-admission-c26";
+        String userToken = jwtTokenService.issueToken(tenantAdm, "dev-adm", Set.of("USER"), Duration.ofMinutes(5));
+        String otherToken = jwtTokenService.issueToken("tenant-other-c26", "mallory", Set.of("USER"), Duration.ofMinutes(5));
+
+        long tasksBefore = taskRepository.countByTenantId(tenantAdm);
+        try {
+            // Configure policy: maxActiveTasks=2, maxTokenBudgetPerTask=40000, allowedModels=[deepseek-chat]
+            mockMvc.perform(put("/api/system/tenants/{id}/policy", tenantAdm)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"planTier": "STARTER", "maxActiveTasks": 2, "maxTokenBudgetPerTask": 40000, "allowedModels": ["deepseek-chat"]}
+                                    """))
+                    .andExpect(status().isOk());
+
+            // Cross-tenant admission-check blocked -> 403
+            mockMvc.perform(post("/api/tenants/{id}/admission-check", tenantAdm)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{}"))
+                    .andExpect(status().isForbidden());
+
+            // 1. Valid request -> ADMITTED_IMMEDIATELY (200)
+            mockMvc.perform(post("/api/tenants/{id}/admission-check", tenantAdm)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tokenBudget": 25000, "primaryModel": "deepseek-chat"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decision").value("ADMITTED_IMMEDIATELY"))
+                    .andExpect(jsonPath("$.httpStatus").value(200))
+                    .andExpect(jsonPath("$.approvedTokenBudget").value(25000));
+
+            // 2. Oversized budget -> REJECTED (400 TOKEN_BUDGET_EXCEEDS_POLICY_CAP)
+            mockMvc.perform(post("/api/tenants/{id}/admission-check", tenantAdm)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tokenBudget": 999999, "primaryModel": "deepseek-chat"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decision").value("REJECTED"))
+                    .andExpect(jsonPath("$.httpStatus").value(400))
+                    .andExpect(jsonPath("$.reason").value("TOKEN_BUDGET_EXCEEDS_POLICY_CAP"));
+
+            // 3. Disallowed model -> REJECTED (403 MODEL_NOT_ALLOWED)
+            mockMvc.perform(post("/api/tenants/{id}/admission-check", tenantAdm)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tokenBudget": 20000, "primaryModel": "forbidden-model"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decision").value("REJECTED"))
+                    .andExpect(jsonPath("$.httpStatus").value(403))
+                    .andExpect(jsonPath("$.reason").value("MODEL_NOT_ALLOWED"));
+
+            // 4. Node draining -> REJECTED (503 NODE_DRAINING)
+            drainStateManager.setDraining(true);
+            mockMvc.perform(post("/api/tenants/{id}/admission-check", tenantAdm)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decision").value("REJECTED"))
+                    .andExpect(jsonPath("$.httpStatus").value(503))
+                    .andExpect(jsonPath("$.reason").value("NODE_DRAINING"));
+            drainStateManager.setDraining(false);
+
+            // Verify side-effect-free invariant: zero tasks created & zero containers leaked!
+            assertThat(taskRepository.countByTenantId(tenantAdm)).isEqualTo(tasksBefore);
+            assertThat(sandboxPool.metrics().activeLeaseCount()).isEqualTo(0);
+
+            // 5. Web Console exposes Lineage & NDJSON export links
+            mockMvc.perform(get("/index.html"))
+                    .andExpect(status().isOk())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(
+                            org.hamcrest.Matchers.allOf(
+                                    org.hamcrest.Matchers.containsString("/lineage"),
+                                    org.hamcrest.Matchers.containsString("/events/export")
+                            )
+                    ));
+        } finally {
+            drainStateManager.setDraining(false);
+            mockMvc.perform(delete("/api/system/tenants/{id}/policy", tenantAdm)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isNoContent());
         }
     }
 }

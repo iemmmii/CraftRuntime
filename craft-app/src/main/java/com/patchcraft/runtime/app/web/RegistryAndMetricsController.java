@@ -239,6 +239,23 @@ public class RegistryAndMetricsController {
         return orchestrationService.getTenantUsage(tenantId);
     }
 
+    public record AdmissionCheckRequest(Long tokenBudget, String primaryModel, Boolean queueIfPoolFull) {}
+
+    @PostMapping("/api/tenants/{tenantId}/admission-check")
+    public TaskOrchestrationService.AdmissionCheckResult checkTenantAdmission(
+            @PathVariable String tenantId,
+            @RequestBody(required = false) AdmissionCheckRequest req
+    ) {
+        TenantContext.assertTenantAccess(tenantId);
+        return orchestrationService.simulateTaskAdmission(
+                tenantId,
+                req != null ? req.tokenBudget() : null,
+                req != null ? req.primaryModel() : null,
+                req != null && Boolean.TRUE.equals(req.queueIfPoolFull()),
+                drainStateManager.isDraining()
+        );
+    }
+
     @GetMapping("/api/tenants/{tenantId}/llm-usage")
     public LlmUsageLedgerService.FinOpsReport tenantLlmUsage(@PathVariable String tenantId) {
         TenantContext.assertTenantAccess(tenantId);
