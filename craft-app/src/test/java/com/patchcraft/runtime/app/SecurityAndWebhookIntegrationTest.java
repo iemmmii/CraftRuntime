@@ -1777,4 +1777,71 @@ class SecurityAndWebhookIntegrationTest {
             }
         }
     }
+
+    @Test
+    void mcpRegistrySearchVersionListingAndAdminDeactivationLifecycleWorkEndToEnd() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String userToken = jwtTokenService.issueToken("tenant-mcp-c28", "dev", Set.of("USER"), Duration.ofMinutes(5));
+
+        String manifestJson = """
+                {
+                  "server_name": "patchcraft-code-tools",
+                  "version": "1.2.0",
+                  "tools": [
+                    {
+                      "name": "rename_symbol_ast",
+                      "description": "Tree-sitter AST safe refactor",
+                      "inputSchema": {"type": "object", "properties": {"old_name": {"type": "string"}}}
+                    }
+                  ]
+                }
+                """;
+        MvcResult regRes = mockMvc.perform(post("/api/registry/mcp")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(manifestJson))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.serverName").value("patchcraft-code-tools"))
+                .andExpect(jsonPath("$.enabled").value(true))
+                .andReturn();
+        long mcpId = objectMapper.readTree(regRes.getResponse().getContentAsString()).get("id").asLong();
+
+        // 1. Search by tool keyword & list versions
+        mockMvc.perform(get("/api/registry/mcp/search")
+                        .param("q", "rename_symbol_ast")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                .andExpect(jsonPath("$[0].serverName").value("patchcraft-code-tools"));
+
+        mockMvc.perform(get("/api/registry/mcp/{serverName}", "patchcraft-code-tools")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].version").value("1.2.0"));
+
+        // 2. Non-admin cannot deactivate -> 403; Admin deactivates -> 200 enabled=false & hidden from active search!
+        mockMvc.perform(post("/api/registry/mcp/{id}/deactivate", mcpId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/registry/mcp/{id}/deactivate", mcpId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.enabled").value(false));
+
+        MvcResult searchAfter = mockMvc.perform(get("/api/registry/mcp/search")
+                        .param("q", "rename_symbol_ast")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(searchAfter.getResponse().getContentAsString()).doesNotContain("patchcraft-code-tools");
+
+        // 3. V4 Audit Trail recorded MCP_DEACTIVATED
+        mockMvc.perform(get("/api/system/audit")
+                        .param("action", "MCP_DEACTIVATED")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+    }
 }

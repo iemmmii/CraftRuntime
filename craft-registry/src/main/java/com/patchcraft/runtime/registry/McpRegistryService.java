@@ -93,6 +93,39 @@ public class McpRegistryService {
         return repository.findByEnabledTrueOrderByServerNameAsc();
     }
 
+    @Transactional(readOnly = true)
+    public List<McpRegistryEntity> listVersions(String serverName) {
+        if (serverName == null || serverName.isBlank()) {
+            throw new IllegalArgumentException("serverName must not be blank");
+        }
+        return repository.findByServerNameOrderByCreatedAtDesc(serverName.trim());
+    }
+
+    @Transactional(readOnly = true)
+    public List<McpRegistryEntity> searchActiveManifests(String query) {
+        List<McpRegistryEntity> active = repository.findByEnabledTrueOrderByServerNameAsc();
+        if (query == null || query.isBlank()) {
+            return active;
+        }
+        String needle = query.trim().toLowerCase(java.util.Locale.ROOT);
+        return active.stream()
+                .filter(m -> (m.getServerName() != null && m.getServerName().toLowerCase(java.util.Locale.ROOT).contains(needle))
+                        || (m.getVersion() != null && m.getVersion().toLowerCase(java.util.Locale.ROOT).contains(needle))
+                        || (m.getManifestJson() != null && m.getManifestJson().toLowerCase(java.util.Locale.ROOT).contains(needle)))
+                .toList();
+    }
+
+    @Transactional
+    public McpRegistryEntity deactivateManifest(Long id) {
+        McpRegistryEntity entity = repository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("MCP manifest not found: " + id));
+        if (entity.isEnabled()) {
+            entity.setEnabled(false);
+            return repository.saveAndFlush(entity);
+        }
+        return entity;
+    }
+
     private static String sha256Hex(String input) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));

@@ -9,4 +9,6 @@ public interface McpRegistryRepository extends JpaRepository<McpRegistryEntity, 
     Optional<McpRegistryEntity> findByServerNameAndVersion(String serverName, String version);
 
     List<McpRegistryEntity> findByEnabledTrueOrderByServerNameAsc();
+
+    List<McpRegistryEntity> findByServerNameOrderByCreatedAtDesc(String serverName);
 }

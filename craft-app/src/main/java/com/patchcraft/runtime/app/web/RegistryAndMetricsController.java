@@ -90,6 +90,34 @@ public class RegistryAndMetricsController {
         return registryService.listActiveManifests();
     }
 
+    @GetMapping("/api/registry/mcp/search")
+    public List<McpRegistryEntity> searchActiveMcp(@RequestParam(required = false) String q) {
+        return registryService.searchActiveManifests(q);
+    }
+
+    @GetMapping("/api/registry/mcp/{serverName}")
+    public List<McpRegistryEntity> listMcpVersions(@PathVariable String serverName) {
+        return registryService.listVersions(serverName);
+    }
+
+    @PostMapping("/api/registry/mcp/{id}/deactivate")
+    public McpRegistryEntity deactivateMcp(@PathVariable Long id) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to deactivate global MCP manifests");
+            }
+        });
+        McpRegistryEntity updated = registryService.deactivateManifest(id);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "MCP_DEACTIVATED",
+                updated.getServerName() + "@" + updated.getVersion(),
+                Map.of("id", updated.getId(), "enabled", updated.isEnabled())
+        );
+        return updated;
+    }
+
     @GetMapping("/api/system/sandbox-pool")
     public SandboxPoolMetrics sandboxPoolMetrics() {
         TenantContext.current().ifPresent(principal -> {
