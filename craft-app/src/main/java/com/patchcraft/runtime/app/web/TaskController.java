@@ -161,6 +161,29 @@ public class TaskController {
         return orchestrationService.getEventsAfter(taskId, afterSeqId, eventType);
     }
 
+    @GetMapping(value = "/{taskId}/events/export", produces = "application/x-ndjson")
+    public org.springframework.http.ResponseEntity<String> exportEventsNdjson(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        List<AgentEventEntity> events = orchestrationService.getEventsAfter(taskId, 0L);
+        StringBuilder sb = new StringBuilder();
+        for (AgentEventEntity e : events) {
+            if (e.getPayloadJson() != null && !e.getPayloadJson().isBlank()) {
+                sb.append(e.getPayloadJson().replace("\r", "").replace("\n", " ").trim()).append('\n');
+            }
+        }
+        String safeFile = taskId.replaceAll("[^A-Za-z0-9._-]", "_") + ".events.jsonl";
+        return org.springframework.http.ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/x-ndjson"))
+                .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + safeFile + "\"")
+                .body(sb.toString());
+    }
+
+    @GetMapping("/{taskId}/lineage")
+    public TaskOrchestrationService.TaskLineageGraph getTaskLineage(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return orchestrationService.getTaskLineage(taskId);
+    }
+
     @GetMapping(value = "/{taskId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamEvents(
             @PathVariable String taskId,

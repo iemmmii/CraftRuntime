@@ -8,6 +8,7 @@ import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.retry.RetryConfig;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.client.HttpClientErrorException;
@@ -40,6 +41,7 @@ public class LlmGatewayService {
     private final Counter promptTokenCounter;
     private final Counter completionTokenCounter;
     private final Counter cachedTokenCounter;
+    private final Timer upstreamLatencyTimer;
 
     public LlmGatewayService(
             LlmGatewayProperties props,
@@ -76,6 +78,10 @@ public class LlmGatewayService {
         this.promptTokenCounter = meterRegistry.counter("craft.llm.tokens.prompt");
         this.completionTokenCounter = meterRegistry.counter("craft.llm.tokens.completion");
         this.cachedTokenCounter = meterRegistry.counter("craft.llm.tokens.cached");
+        this.upstreamLatencyTimer = Timer.builder("craft.llm.upstream.latency")
+                .description("Upstream LLM chat completion round-trip latency")
+                .publishPercentiles(0.5, 0.95, 0.99)
+                .register(meterRegistry);
     }
 
     public record GatewayHealthSnapshot(
@@ -131,11 +137,8 @@ public class LlmGatewayService {
             Integer tenantRpmOverride
     ) {
         requestCounter.increment();
-        if (tenantRpmOverride != null && tenantRpmOverride > 0) {
-            rateLimiter.checkAndConsume(tenantId, tenantRpmOverride);
-        } else {
-            rateLimiter.checkAndConsume(tenantId);
-        }
+        int rpmOverride = (tenantRpmOverride != null && tenantRpmOverride > 0) ? tenantRpmOverride : 0;
+        TenantRateLimiter.RateLimitStatus rlStatus = rateLimiter.checkAndConsumeWithStatus(tenantId, rpmOverride);
         budgetTracker.assertWithinBudget(taskId);
 
         Map<String, Object> routedBody = new LinkedHashMap<>(rawRequestBody);
@@ -167,7 +170,9 @@ public class LlmGatewayService {
                 throw primaryEx;
             }
         }
-        long latencyMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+        long elapsedNs = Math.max(0L, System.nanoTime() - startNs);
+        upstreamLatencyTimer.record(Duration.ofNanos(elapsedNs));
+        long latencyMs = elapsedNs / 1_000_000L;
 
         long promptTokens = 0;
         long completionTokens = 0;
@@ -198,7 +203,9 @@ public class LlmGatewayService {
                 cachedTokens,
                 estimatedCostUsd,
                 cacheSavingsUsd,
-                latencyMs
+                latencyMs,
+                rlStatus.limit(),
+                rlStatus.remaining()
         );
     }
 
@@ -253,8 +260,25 @@ public class LlmGatewayService {
             long cachedTokens,
             double estimatedCostUsd,
             double cacheSavingsUsd,
-            long latencyMs
+            long latencyMs,
+            int rateLimitRequests,
+            int rateLimitRemaining
     ) {
+        public ProxyResult(
+                JsonNode responseBody,
+                String resolvedModel,
+                boolean usedFallback,
+                long promptTokens,
+                long completionTokens,
+                long cachedTokens,
+                double estimatedCostUsd,
+                double cacheSavingsUsd,
+                long latencyMs
+        ) {
+            this(responseBody, resolvedModel, usedFallback, promptTokens, completionTokens, cachedTokens,
+                    estimatedCostUsd, cacheSavingsUsd, latencyMs, -1, -1);
+        }
+
         public ProxyResult(
                 JsonNode responseBody,
                 String resolvedModel,

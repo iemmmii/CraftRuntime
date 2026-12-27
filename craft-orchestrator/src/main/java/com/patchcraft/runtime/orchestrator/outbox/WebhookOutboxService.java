@@ -332,6 +332,61 @@ public class WebhookOutboxService {
         return outboxRepo.save(item);
     }
 
+    public record WebhookTestResult(
+            boolean delivered,
+            long latencyMs,
+            boolean signedWithCustomSecret,
+            String targetUrl,
+            String error
+    ) {}
+
+    /**
+     * Side-effect-free webhook connectivity & SSRF pre-flight probe signed with the tenant's
+     * resolved HMAC-SHA256 secret (Flyway V10 custom secret or platform default).
+     */
+    public WebhookTestResult testWebhookDelivery(String tenantId, String targetUrl) {
+        if (targetUrl == null || targetUrl.isBlank()) {
+            throw new IllegalArgumentException("targetUrl is required");
+        }
+        String cleanUrl = targetUrl.trim();
+        urlValidator.validateOrThrow(cleanUrl);
+
+        Instant now = clock.instant();
+        String effTenant = (tenantId == null || tenantId.isBlank()) ? "system" : tenantId.trim();
+        String effectiveSecret = (tenantPolicyService != null)
+                ? tenantPolicyService.resolveWebhookSigningSecret(effTenant, signingSecret)
+                : signingSecret;
+        boolean customSecretUsed = !effectiveSecret.equals(signingSecret);
+
+        Map<String, Object> probe = new LinkedHashMap<>();
+        probe.put("event_type", "WEBHOOK_PING");
+        probe.put("tenant_id", effTenant);
+        probe.put("timestamp", now.toString());
+        probe.put("message", "CraftRuntime outbound webhook connectivity & HMAC-SHA256 verification probe");
+        String payloadJson = serialize(probe);
+
+        String ts = String.valueOf(now.getEpochSecond());
+        String sig = computeSignatureHeader(ts, payloadJson, effectiveSecret);
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-Craft-Timestamp", ts);
+        headers.put("X-Craft-Signature-256", sig);
+        String activeTp = MDC.get("traceparent");
+        if (activeTp != null && !activeTp.isBlank()) {
+            headers.put("traceparent", activeTp);
+        }
+
+        long startNs = System.nanoTime();
+        try {
+            deliveryClient.postJson(cleanUrl, payloadJson, "ping:" + effTenant + ":" + ts, headers);
+            long latencyMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            return new WebhookTestResult(true, latencyMs, customSecretUsed, cleanUrl, null);
+        } catch (Exception ex) {
+            long latencyMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            String err = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+            return new WebhookTestResult(false, latencyMs, customSecretUsed, cleanUrl, err);
+        }
+    }
+
     public record BatchReplayResult(int replayedCount, List<Long> replayedIds) {}
 
     /**

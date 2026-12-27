@@ -162,6 +162,12 @@ public class LlmProxyController {
                 .header("X-Craft-Estimated-Cost-Usd", String.format("%.6f", result.estimatedCostUsd()))
                 .header("X-Craft-Cache-Hit-Pct", String.format("%.1f", cacheHitPct))
                 .header("X-Craft-Latency-Ms", String.valueOf(result.latencyMs()));
+        if (result.rateLimitRequests() > 0) {
+            responseBuilder.header("X-RateLimit-Limit-Requests", String.valueOf(result.rateLimitRequests()));
+        }
+        if (result.rateLimitRemaining() >= 0) {
+            responseBuilder.header("X-RateLimit-Remaining-Requests", String.valueOf(result.rateLimitRemaining()));
+        }
 
         if (streamRequested) {
             String ssePayload = formatCompletionAsOpenAiSse(result.responseBody(), result.resolvedModel());

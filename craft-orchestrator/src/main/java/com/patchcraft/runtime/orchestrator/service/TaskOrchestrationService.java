@@ -792,6 +792,86 @@ public class TaskOrchestrationService {
         return eventRepo.findByTaskIdAndSeqIdGreaterThanOrderBySeqIdAsc(taskId, afterSeqId);
     }
 
+    public record TaskLineageNode(
+            String taskId,
+            String parentTaskId,
+            String forkedFromCheckpointId,
+            String relation,
+            TaskStatus status,
+            int priority,
+            int retryCount,
+            double costUsd,
+            Instant createdAt
+    ) {}
+
+    public record TaskLineageGraph(
+            String rootTaskId,
+            String requestedTaskId,
+            int totalNodes,
+            List<TaskLineageNode> nodes
+    ) {}
+
+    /**
+     * Traverses upward (cycle-guarded, depth<=32) to the lineage root and BFS-expands all
+     * descendant Time-Travel forks, manual retries, and watchdog auto-retries.
+     */
+    @Transactional(readOnly = true)
+    public TaskLineageGraph getTaskLineage(String taskId) {
+        AgentTaskEntity current = requireTask(taskId);
+        java.util.Set<String> visitedUp = new LinkedHashSet<>();
+        AgentTaskEntity root = current;
+        int hops = 0;
+        while (root.getParentTaskId() != null && !root.getParentTaskId().isBlank() && hops < 32) {
+            visitedUp.add(root.getTaskId());
+            if (visitedUp.contains(root.getParentTaskId())) {
+                break;
+            }
+            Optional<AgentTaskEntity> parentOpt = taskRepo.findById(root.getParentTaskId());
+            if (parentOpt.isEmpty()) {
+                break;
+            }
+            root = parentOpt.get();
+            hops++;
+        }
+
+        List<TaskLineageNode> nodes = new ArrayList<>();
+        java.util.ArrayDeque<AgentTaskEntity> queue = new java.util.ArrayDeque<>();
+        java.util.Set<String> seen = new LinkedHashSet<>();
+        queue.add(root);
+        seen.add(root.getTaskId());
+
+        while (!queue.isEmpty() && nodes.size() < 100) {
+            AgentTaskEntity node = queue.poll();
+            String relation = "ROOT";
+            if (node.getParentTaskId() != null && !node.getParentTaskId().isBlank()) {
+                if (node.getForkedFromCheckpointId() != null && !node.getForkedFromCheckpointId().isBlank()) {
+                    relation = "FORK";
+                } else if (node.getTagsCsv() != null && node.getTagsCsv().contains(",auto-retry,")) {
+                    relation = "AUTO_RETRY";
+                } else {
+                    relation = "RETRY";
+                }
+            }
+            nodes.add(new TaskLineageNode(
+                    node.getTaskId(),
+                    node.getParentTaskId(),
+                    node.getForkedFromCheckpointId(),
+                    relation,
+                    node.getStatus(),
+                    node.getPriority(),
+                    node.getRetryCount(),
+                    node.getCostUsd(),
+                    node.getCreatedAt()
+            ));
+            for (AgentTaskEntity child : taskRepo.findByParentTaskIdOrderByCreatedAtAsc(node.getTaskId())) {
+                if (seen.add(child.getTaskId())) {
+                    queue.add(child);
+                }
+            }
+        }
+        return new TaskLineageGraph(root.getTaskId(), taskId, nodes.size(), nodes);
+    }
+
     @Transactional(readOnly = true)
     public AgentTaskEntity getTask(String taskId) {
         return requireTask(taskId);

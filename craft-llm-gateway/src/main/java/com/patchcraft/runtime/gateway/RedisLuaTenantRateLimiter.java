@@ -38,13 +38,13 @@ public class RedisLuaTenantRateLimiter implements TenantRateLimiter {
               tokens = tokens - 1.0
               redis.call('HMSET', key, 'tokens', tostring(tokens), 'ts', tostring(last_ts))
               redis.call('PEXPIRE', key, ttl_ms)
-              return {1, 0}
+              return {1, 0, math.floor(tokens)}
             else
               local deficit = 1.0 - tokens
               local retry_sec = math.max(1, math.ceil(deficit / math.max(0.000001, refill_per_ms * 1000.0)))
               redis.call('HMSET', key, 'tokens', tostring(tokens), 'ts', tostring(last_ts))
               redis.call('PEXPIRE', key, ttl_ms)
-              return {0, retry_sec}
+              return {0, retry_sec, 0}
             end
             """;
 
@@ -77,8 +77,13 @@ public class RedisLuaTenantRateLimiter implements TenantRateLimiter {
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public void checkAndConsume(String tenantId, int rpmOverride) {
+        checkAndConsumeWithStatus(tenantId, rpmOverride);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public RateLimitStatus checkAndConsumeWithStatus(String tenantId, int rpmOverride) {
         String keySuffix = (tenantId == null || tenantId.isBlank()) ? "anonymous" : tenantId.trim();
         String redisKey = "craft:rl:tenant:" + keySuffix;
         double effectiveCap = rpmOverride > 0 ? rpmOverride : capacity;
@@ -93,13 +98,16 @@ public class RedisLuaTenantRateLimiter implements TenantRateLimiter {
                 String.valueOf(keyTtlMs)
         );
 
+        int capInt = (int) Math.round(effectiveCap);
         if (result == null || result.size() < 2) {
-            return;
+            return new RateLimitStatus(capInt, -1);
         }
         long allowed = result.get(0);
         long retryAfter = result.get(1);
         if (allowed == 0L) {
             throw new RateLimitExceededException(keySuffix, Math.max(1L, retryAfter));
         }
+        int remaining = result.size() >= 3 ? (int) Math.max(0L, result.get(2)) : -1;
+        return new RateLimitStatus(capInt, remaining);
     }
 }

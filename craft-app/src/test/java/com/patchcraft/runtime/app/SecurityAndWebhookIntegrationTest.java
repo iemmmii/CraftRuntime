@@ -1456,4 +1456,125 @@ class SecurityAndWebhookIntegrationTest {
                     .andExpect(status().isNoContent());
         }
     }
+
+    @Test
+    void taskLineageDagNdjsonExportWebhookPingAndRateLimitHeadersWorkEndToEnd() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String tenantLin = "tenant-lineage-c25";
+        String userToken = jwtTokenService.issueToken(tenantLin, "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String otherToken = jwtTokenService.issueToken("tenant-other-c25", "eve", Set.of("USER"), Duration.ofMinutes(5));
+
+        java.util.concurrent.atomic.AtomicReference<String> pingSig = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> pingTs = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> pingBody = new java.util.concurrent.atomic.AtomicReference<>();
+
+        com.sun.net.httpserver.HttpServer mockServer =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        mockServer.createContext("/ping-hook", exchange -> {
+            pingSig.set(exchange.getRequestHeaders().getFirst("X-Craft-Signature-256"));
+            pingTs.set(exchange.getRequestHeaders().getFirst("X-Craft-Timestamp"));
+            pingBody.set(new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        mockServer.createContext("/v1/chat/completions", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] resp = """
+                    {"id":"chatcmpl-rl","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":10}}
+                    """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockServer.start();
+        String origUpstream = llmGatewayProperties.getUpstreamBaseUrl();
+        llmGatewayProperties.setUpstreamBaseUrl("http://127.0.0.1:" + mockServer.getAddress().getPort() + "/v1");
+
+        String rootId = null;
+        String retryId = null;
+        try {
+            // 1. Build ROOT -> RETRY lineage + emit events for NDJSON export
+            AgentTaskEntity root = orchestrationService.submitTask(
+                    tenantLin, "local://repo", "Root task", 40_000L, null, null, null);
+            rootId = root.getTaskId();
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "1.0", rootId, 1L, 1, EventType.TASK_STARTED, Instant.now(), null, Map.of("mode", "fresh")
+            ));
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "1.0", rootId, 2L, 1, EventType.TOOL_CALL, Instant.now(), null, Map.of("command", "pytest -q")
+            ));
+            orchestrationService.cancelTask(rootId);
+            AgentTaskEntity retry = orchestrationService.retryTask(rootId, null, "Retry with debug");
+            retryId = retry.getTaskId();
+
+            // 2. Lineage API returns ROOT + RETRY when queried from child task; cross-tenant -> 403!
+            mockMvc.perform(get("/api/tasks/{id}/lineage", retryId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(get("/api/tasks/{id}/lineage", retryId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.rootTaskId").value(rootId))
+                    .andExpect(jsonPath("$.requestedTaskId").value(retryId))
+                    .andExpect(jsonPath("$.totalNodes").value(2))
+                    .andExpect(jsonPath("$.nodes[0].relation").value("ROOT"))
+                    .andExpect(jsonPath("$.nodes[1].relation").value("RETRY"));
+
+            // 3. NDJSON export returns 2 valid JSON lines; cross-tenant -> 403!
+            mockMvc.perform(get("/api/tasks/{id}/events/export", rootId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherToken))
+                    .andExpect(status().isForbidden());
+
+            MvcResult ndjsonRes = mockMvc.perform(get("/api/tasks/{id}/events/export", rootId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().contentTypeCompatibleWith("application/x-ndjson"))
+                    .andReturn();
+            String[] lines = ndjsonRes.getResponse().getContentAsString().trim().split("\n");
+            assertThat(lines).hasSize(2);
+            assertThat(objectMapper.readTree(lines[0]).get("seq_id").asLong()).isEqualTo(1L);
+            assertThat(objectMapper.readTree(lines[1]).get("event_type").asText()).isEqualTo("TOOL_CALL");
+
+            // 4. Admin Outbox Webhook Pre-Flight Ping delivers signed HMAC-SHA256 probe
+            String pingUrl = "http://127.0.0.1:" + mockServer.getAddress().getPort() + "/ping-hook";
+            mockMvc.perform(post("/api/system/outbox/test-webhook")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"tenantId\":\"" + tenantLin + "\",\"targetUrl\":\"" + pingUrl + "\"}"))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(post("/api/system/outbox/test-webhook")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"tenantId\":\"" + tenantLin + "\",\"targetUrl\":\"" + pingUrl + "\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.delivered").value(true));
+            assertThat(pingBody.get()).contains("WEBHOOK_PING");
+            assertThat(pingSig.get()).isEqualTo(
+                    WebhookOutboxService.computeSignatureHeader(pingTs.get(), pingBody.get(), "craft-dev-outbox-signing-secret"));
+
+            // 5. LLM Proxy emits X-RateLimit-Limit-Requests & X-RateLimit-Remaining-Requests + craft.llm.upstream.latency timer
+            mockMvc.perform(post("/v1/chat/completions")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"model": "deepseek-chat", "messages": [{"role": "user", "content": "ping"}]}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().exists("X-RateLimit-Limit-Requests"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().exists("X-RateLimit-Remaining-Requests"));
+
+            mockMvc.perform(get("/actuator/metrics/craft.llm.upstream.latency"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value("craft.llm.upstream.latency"));
+        } finally {
+            llmGatewayProperties.setUpstreamBaseUrl(origUpstream);
+            mockServer.stop(0);
+            if (retryId != null) orchestrationService.cancelTask(retryId);
+            if (rootId != null) orchestrationService.cancelTask(rootId);
+        }
+    }
 }

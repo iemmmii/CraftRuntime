@@ -128,6 +128,33 @@ public class RegistryAndMetricsController {
         return replayed;
     }
 
+    public record TestWebhookRequest(String tenantId, String targetUrl) {}
+
+    @PostMapping("/api/system/outbox/test-webhook")
+    public WebhookOutboxService.WebhookTestResult testWebhook(@RequestBody TestWebhookRequest req) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to test outbound webhooks");
+            }
+        });
+        if (req == null || req.targetUrl() == null || req.targetUrl().isBlank()) {
+            throw new IllegalArgumentException("targetUrl is required");
+        }
+        WebhookOutboxService.WebhookTestResult res = outboxService.testWebhookDelivery(req.tenantId(), req.targetUrl());
+        auditLogService.record(
+                req.tenantId() != null && !req.tenantId().isBlank() ? req.tenantId().trim() : "system",
+                TenantContext.currentActor(),
+                "WEBHOOK_TESTED",
+                res.targetUrl(),
+                Map.of(
+                        "delivered", res.delivered(),
+                        "latency_ms", res.latencyMs(),
+                        "custom_secret", res.signedWithCustomSecret()
+                )
+        );
+        return res;
+    }
+
     @PostMapping("/api/system/outbox/replay-all-dead-letters")
     public WebhookOutboxService.BatchReplayResult replayAllOutboxDeadLetters(
             @RequestParam(defaultValue = "50") int limit
