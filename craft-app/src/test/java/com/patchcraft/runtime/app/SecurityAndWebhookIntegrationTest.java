@@ -971,4 +971,198 @@ class SecurityAndWebhookIntegrationTest {
             mockUpstream.stop(0);
         }
     }
+
+    @Test
+    void githubChatOpsTriggersPriorityTaskIgnoresBotsAndTaskRetryEnforcesTerminalAndTenantRules() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String ownerToken = jwtTokenService.issueToken("gh-iemmmii", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String otherToken = jwtTokenService.issueToken("tenant-intruder", "mallory", Set.of("USER"), Duration.ofMinutes(5));
+
+        String botPayload = """
+                {
+                  "action": "created",
+                  "sender": {"login": "patchcraft[bot]", "type": "Bot"},
+                  "comment": {"body": "/patchcraft priority=1 fix again"},
+                  "repository": {"clone_url": "https://github.com/iemmmii/demo.git", "owner": {"login": "iemmmii"}},
+                  "issue": {"number": 88, "title": "Loop guard", "body": "Bot comment"}
+                }
+                """;
+        String botSig = "sha256=" + GitHubWebhookController.computeHmacSha256Hex(botPayload, "craft-dev-webhook-secret");
+        mockMvc.perform(post("/api/webhooks/github")
+                        .header("X-GitHub-Event", "issue_comment")
+                        .header("X-Hub-Signature-256", botSig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(botPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ignored").value(true));
+
+        String humanPayload = """
+                {
+                  "action": "created",
+                  "sender": {"login": "gaox", "type": "User"},
+                  "comment": {"body": "/patchcraft priority=1 please add unit test for null price"},
+                  "repository": {"clone_url": "https://github.com/iemmmii/demo.git", "owner": {"login": "iemmmii"}},
+                  "issue": {"number": 88, "title": "Fix null price", "body": "NullPointerException in BillingService"}
+                }
+                """;
+        String humanSig = "sha256=" + GitHubWebhookController.computeHmacSha256Hex(humanPayload, "craft-dev-webhook-secret");
+
+        String origTaskId = null;
+        String retriedTaskId = null;
+        try {
+            MvcResult ghRes = mockMvc.perform(post("/api/webhooks/github")
+                            .header("X-GitHub-Event", "issue_comment")
+                            .header("X-GitHub-Delivery", "chatops-delivery-88")
+                            .header("X-Hub-Signature-256", humanSig)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(humanPayload))
+                    .andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.triggered").value(true))
+                    .andExpect(jsonPath("$.trigger_mode").value("chatops"))
+                    .andExpect(jsonPath("$.priority").value(1))
+                    .andReturn();
+            origTaskId = objectMapper.readTree(ghRes.getResponse().getContentAsString()).get("task_id").asText();
+
+            // Active task cannot be retried yet -> 400 Bad Request
+            mockMvc.perform(post("/api/tasks/{id}/retry", origTaskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken))
+                    .andExpect(status().isBadRequest());
+
+            // Cancel original task so it becomes terminal CANCELLED
+            orchestrationService.cancelTask(origTaskId);
+
+            // Cross-tenant caller cannot retry -> 403 Forbidden
+            mockMvc.perform(post("/api/tasks/{id}/retry", origTaskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherToken))
+                    .andExpect(status().isForbidden());
+
+            // Owning tenant retries -> 201 Created, preserves priority=1 & tags (+retry), links parentTaskId
+            MvcResult retryRes = mockMvc.perform(post("/api/tasks/{id}/retry", origTaskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tokenBudget": 90000, "overrideInstruction": "Also check negative price"}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.parentTaskId").value(origTaskId))
+                    .andExpect(jsonPath("$.priority").value(1))
+                    .andExpect(jsonPath("$.tokenBudget").value(90000))
+                    .andReturn();
+            retriedTaskId = objectMapper.readTree(retryRes.getResponse().getContentAsString()).get("taskId").asText();
+            assertThat(orchestrationService.getTask(retriedTaskId).getTagsCsv()).contains("chatops").contains("retry");
+
+            // Verify V4 audit entries recorded for both GITHUB_WEBHOOK_TRIGGERED and TASK_RETRIED
+            mockMvc.perform(get("/api/system/audit")
+                            .param("action", "GITHUB_WEBHOOK_TRIGGERED")
+                            .param("tenantId", "gh-iemmmii")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+            mockMvc.perform(get("/api/system/audit")
+                            .param("action", "TASK_RETRIED")
+                            .param("tenantId", "gh-iemmmii")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+        } finally {
+            if (origTaskId != null) orchestrationService.cancelTask(origTaskId);
+            if (retriedTaskId != null) orchestrationService.cancelTask(retriedTaskId);
+        }
+    }
+
+    @Test
+    void llmProxyOpenAiStreamTrueEmitsCompliantSseChunksToolCallsAndRecordsV8Ledger() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String tenantStream = "tenant-sse-stream";
+        String userToken = jwtTokenService.issueToken(tenantStream, "stream-dev", Set.of("USER"), Duration.ofMinutes(5));
+
+        java.util.concurrent.atomic.AtomicBoolean upstreamSawStreamFalse = new java.util.concurrent.atomic.AtomicBoolean(false);
+        com.sun.net.httpserver.HttpServer mockUpstream =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        mockUpstream.createContext("/v1/chat/completions", exchange -> {
+            String reqBody = new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            if (reqBody.contains("\"stream\":false")) {
+                upstreamSawStreamFalse.set(true);
+            }
+            byte[] resp = """
+                    {
+                      "id": "chatcmpl-stream-1",
+                      "object": "chat.completion",
+                      "created": 1766275200,
+                      "model": "deepseek-chat",
+                      "choices": [{
+                        "index": 0,
+                        "message": {
+                          "role": "assistant",
+                          "content": "PatchCraft streaming response verified across multiple SSE chunks.",
+                          "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "grep_code", "arguments": "{\\"pattern\\":\\"Order\\"}"}
+                          }]
+                        },
+                        "finish_reason": "tool_calls"
+                      }],
+                      "usage": {"prompt_tokens": 5000, "completion_tokens": 120, "prompt_cache_hit_tokens": 4500}
+                    }
+                    """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockUpstream.start();
+        String origUpstream = llmGatewayProperties.getUpstreamBaseUrl();
+        llmGatewayProperties.setUpstreamBaseUrl("http://127.0.0.1:" + mockUpstream.getAddress().getPort() + "/v1");
+
+        try {
+            MvcResult sseRes = mockMvc.perform(post("/v1/chat/completions")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .header("X-Agent-Role", "executor")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"model": "deepseek-chat", "stream": true, "messages": [{"role": "user", "content": "find Order"}]}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("X-Craft-Stream-Mode", "buffered-sse"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("X-Craft-Cache-Hit-Pct", "90.0"))
+                    .andReturn();
+
+            assertThat(upstreamSawStreamFalse.get()).isTrue();
+            String body = sseRes.getResponse().getContentAsString();
+            assertThat(body).contains("data: [DONE]");
+            assertThat(body).contains("\"object\":\"chat.completion.chunk\"");
+            assertThat(body).contains("\"grep_code\"");
+            assertThat(body).contains("\"finish_reason\":\"tool_calls\"");
+
+            // Reassemble content deltas from SSE frames and confirm exact round-trip text
+            StringBuilder reassembled = new StringBuilder();
+            int chunkCount = 0;
+            for (String line : body.split("\n")) {
+                if (!line.startsWith("data: ") || line.equals("data: [DONE]")) {
+                    continue;
+                }
+                chunkCount++;
+                var node = objectMapper.readTree(line.substring(6));
+                var contentNode = node.path("choices").path(0).path("delta").path("content");
+                if (contentNode.isTextual()) {
+                    reassembled.append(contentNode.asText());
+                }
+            }
+            assertThat(chunkCount).isGreaterThanOrEqualTo(4);
+            assertThat(reassembled.toString()).isEqualTo("PatchCraft streaming response verified across multiple SSE chunks.");
+
+            // Verify Flyway V8 FinOps ledger recorded the streamed call with 90.0% KV-Cache hit!
+            mockMvc.perform(get("/api/tenants/{id}/llm-usage", tenantStream)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalCalls").value(1))
+                    .andExpect(jsonPath("$.cacheHitRatePct").value(90.0));
+        } finally {
+            llmGatewayProperties.setUpstreamBaseUrl(origUpstream);
+            mockUpstream.stop(0);
+        }
+    }
 }

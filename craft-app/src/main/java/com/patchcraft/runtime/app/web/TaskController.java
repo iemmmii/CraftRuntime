@@ -68,6 +68,11 @@ public class TaskController {
             String overrideInstruction
     ) {}
 
+    public record RetryTaskRequest(
+            Long tokenBudget,
+            String overrideInstruction
+    ) {}
+
     public record BatchCancelRequest(
             List<String> taskIds,
             String tag
@@ -211,6 +216,32 @@ public class TaskController {
                 )
         );
         return result;
+    }
+
+    @PostMapping("/{taskId}/retry")
+    @ResponseStatus(HttpStatus.CREATED)
+    public AgentTaskEntity retryTask(
+            @PathVariable String taskId,
+            @RequestBody(required = false) RetryTaskRequest req
+    ) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        if (drainStateManager.isDraining()) {
+            throw new DrainStateManager.NodeDrainingException("CraftRuntime node is draining for rolling upgrade");
+        }
+        AgentTaskEntity retried = orchestrationService.retryTask(
+                taskId,
+                req != null ? req.tokenBudget() : null,
+                req != null ? req.overrideInstruction() : null
+        );
+        budgetTracker.setBudget(retried.getTaskId(), retried.getTokenBudget());
+        auditLogService.record(
+                retried.getTenantId(),
+                TenantContext.currentActor(),
+                "TASK_RETRIED",
+                retried.getTaskId(),
+                Map.of("parent_task_id", taskId, "priority", retried.getPriority())
+        );
+        return retried;
     }
 
     @PostMapping("/{taskId}/cancel")

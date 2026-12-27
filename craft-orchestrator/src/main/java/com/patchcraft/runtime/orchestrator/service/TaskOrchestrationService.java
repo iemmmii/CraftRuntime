@@ -901,6 +901,58 @@ public class TaskOrchestrationService {
         return taskRepo.sumCostUsdByTenantId(tenantId);
     }
 
+    /**
+     * Retries a terminal (`FAILED` or `CANCELLED`) task as a new child task linked via `parentTaskId`,
+     * preserving tenant, repo, callback URL, priority, and tags while allocating a fresh sandbox.
+     */
+    public AgentTaskEntity retryTask(String originalTaskId, Long overrideTokenBudget, String overrideInstruction) {
+        AgentTaskEntity orig = readOnlyTx.execute(s -> requireTask(originalTaskId));
+        if (orig == null) {
+            throw new IllegalArgumentException("Task not found: " + originalTaskId);
+        }
+        if (orig.getStatus() != TaskStatus.FAILED && orig.getStatus() != TaskStatus.CANCELLED) {
+            throw new IllegalArgumentException(
+                    "Only FAILED or CANCELLED tasks can be retried (current status=" + orig.getStatus() + ")");
+        }
+        List<String> origTags = new ArrayList<>();
+        if (orig.getTagsCsv() != null && !orig.getTagsCsv().isBlank()) {
+            for (String tk : orig.getTagsCsv().split(",")) {
+                String clean = tk.trim();
+                if (!clean.isEmpty()) {
+                    origTags.add(clean);
+                }
+            }
+        }
+        if (!origTags.contains("retry") && origTags.size() < 8) {
+            origTags.add("retry");
+        }
+        String problem = (overrideInstruction != null && !overrideInstruction.isBlank())
+                ? (orig.getProblemStatement() + "\n\n[Retry Guidance] " + overrideInstruction.trim())
+                : orig.getProblemStatement();
+        long requestedBudget = (overrideTokenBudget != null && overrideTokenBudget > 0)
+                ? overrideTokenBudget
+                : orig.getTokenBudget();
+
+        AgentTaskEntity created = submitTask(
+                orig.getTenantId(),
+                orig.getRepoUrl(),
+                problem,
+                requestedBudget,
+                null,
+                null,
+                null,
+                orig.getCallbackUrl(),
+                null,
+                orig.getPriority(),
+                origTags
+        );
+        return requiresNewTx.execute(status -> {
+            AgentTaskEntity fresh = requireTask(created.getTaskId());
+            fresh.setParentTaskId(orig.getTaskId());
+            return taskRepo.saveAndFlush(fresh);
+        });
+    }
+
     public record BatchCancelResult(
             int requestedCount,
             int cancelledCount,
