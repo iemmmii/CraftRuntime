@@ -96,6 +96,19 @@ public class LlmUsageLedgerService {
         return aggregate("global", repo.findAll());
     }
 
+    @Transactional(readOnly = true)
+    public Map<String, FinOpsReport> getReportsByTenant() {
+        Map<String, List<LlmUsageLedgerEntity>> grouped = new LinkedHashMap<>();
+        for (LlmUsageLedgerEntity row : repo.findAll()) {
+            grouped.computeIfAbsent(row.getTenantId(), k -> new ArrayList<>()).add(row);
+        }
+        Map<String, FinOpsReport> reports = new LinkedHashMap<>();
+        for (Map.Entry<String, List<LlmUsageLedgerEntity>> e : grouped.entrySet()) {
+            reports.put(e.getKey(), aggregate("tenant:" + e.getKey(), e.getValue()));
+        }
+        return reports;
+    }
+
     private FinOpsReport aggregate(String scope, List<LlmUsageLedgerEntity> rows) {
         long totalCalls = rows.size();
         long prompt = 0L;

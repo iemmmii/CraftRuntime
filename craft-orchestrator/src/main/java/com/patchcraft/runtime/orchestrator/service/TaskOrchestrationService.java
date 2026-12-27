@@ -948,6 +948,90 @@ public class TaskOrchestrationService {
         );
     }
 
+    public record TenantLeaderboardEntry(
+            String tenantId,
+            String planTier,
+            long totalTasks,
+            long completedTasks,
+            long failedTasks,
+            long retriedTasks,
+            double completionRatePct,
+            long totalTokensUsed,
+            double totalCostUsd,
+            long llmCalls,
+            double cacheHitRatePct,
+            double cacheSavingsUsd,
+            long p95LlmLatencyMs
+    ) {}
+
+    /**
+     * Multi-tenant FinOps & reliability chargeback leaderboard combining task lifecycle aggregates
+     * with Flyway V8 LLM FinOps ledger reports.
+     */
+    @Transactional(readOnly = true)
+    public List<TenantLeaderboardEntry> getTenantLeaderboard(
+            String sortBy,
+            int limit,
+            Map<String, LlmUsageLedgerService.FinOpsReport> finOpsByTenant
+    ) {
+        int safeLimit = Math.min(100, Math.max(1, limit));
+        Map<String, List<AgentTaskEntity>> tasksByTenant = new LinkedHashMap<>();
+        for (AgentTaskEntity t : taskRepo.findAll()) {
+            tasksByTenant.computeIfAbsent(t.getTenantId(), k -> new ArrayList<>()).add(t);
+        }
+        java.util.Set<String> allTenants = new LinkedHashSet<>(tasksByTenant.keySet());
+        if (finOpsByTenant != null) {
+            allTenants.addAll(finOpsByTenant.keySet());
+        }
+
+        List<TenantLeaderboardEntry> rows = new ArrayList<>(allTenants.size());
+        for (String tid : allTenants) {
+            List<AgentTaskEntity> tList = tasksByTenant.getOrDefault(tid, List.of());
+            long totalTasks = tList.size();
+            long completed = 0L;
+            long failed = 0L;
+            long retried = 0L;
+            long tokens = 0L;
+            double taskCost = 0.0;
+            for (AgentTaskEntity t : tList) {
+                if (t.getStatus() == TaskStatus.COMPLETED) completed++;
+                if (t.getStatus() == TaskStatus.FAILED) failed++;
+                if (t.getRetryCount() > 0) retried++;
+                tokens += t.getTokenUsed();
+                taskCost += t.getCostUsd();
+            }
+            LlmUsageLedgerService.FinOpsReport fin = finOpsByTenant != null ? finOpsByTenant.get(tid) : null;
+            double effectiveCost = Math.max(taskCost, fin != null ? fin.totalCostUsd() : 0.0);
+            long effectiveTokens = Math.max(tokens, fin != null ? (fin.totalPromptTokens() + fin.totalCompletionTokens()) : 0L);
+            long terminal = completed + failed;
+            double compRate = terminal > 0 ? Math.round((completed * 10000.0) / terminal) / 100.0 : 0.0;
+            String tier = tenantPolicyService.getEffectivePolicy(tid).planTier();
+            rows.add(new TenantLeaderboardEntry(
+                    tid,
+                    tier,
+                    totalTasks,
+                    completed,
+                    failed,
+                    retried,
+                    compRate,
+                    effectiveTokens,
+                    Math.round(effectiveCost * 1_000_000.0) / 1_000_000.0,
+                    fin != null ? fin.totalCalls() : 0L,
+                    fin != null ? fin.cacheHitRatePct() : 0.0,
+                    fin != null ? fin.totalCacheSavingsUsd() : 0.0,
+                    fin != null ? fin.p95LatencyMs() : 0L
+            ));
+        }
+
+        String key = sortBy == null ? "cost" : sortBy.trim().toLowerCase(java.util.Locale.ROOT);
+        rows.sort((a, b) -> switch (key) {
+            case "tasks" -> Long.compare(b.totalTasks(), a.totalTasks());
+            case "cachehit", "cache_hit" -> Double.compare(b.cacheHitRatePct(), a.cacheHitRatePct());
+            default -> Double.compare(b.totalCostUsd(), a.totalCostUsd());
+        });
+        return rows.size() <= safeLimit ? rows : rows.subList(0, safeLimit);
+    }
+
     @Transactional(readOnly = true)
     public SystemAnalyticsSnapshot getSystemAnalytics() {
         Map<String, Long> tasksByStatus = new LinkedHashMap<>();

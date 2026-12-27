@@ -28,7 +28,8 @@ public class TenantPolicyService {
             int rpmLimit,
             double monthlyBudgetUsd,
             Set<String> allowedModels,
-            boolean customPolicy
+            boolean customPolicy,
+            boolean hasCustomWebhookSecret
     ) {
         public boolean isModelAllowed(String candidateModel) {
             if (allowedModels == null || allowedModels.isEmpty() || candidateModel == null || candidateModel.isBlank()) {
@@ -54,7 +55,8 @@ public class TenantPolicyService {
             Long maxTokenBudgetPerTask,
             Integer rpmLimit,
             Double monthlyBudgetUsd,
-            Set<String> allowedModels
+            Set<String> allowedModels,
+            String webhookSigningSecret
     ) {}
 
     private record CachedEntry(EffectiveTenantPolicy policy, long expiresAtMillis) {}
@@ -161,6 +163,17 @@ public class TenantPolicyService {
                     .toList();
             entity.setAllowedModelsCsv(cleaned.isEmpty() ? null : String.join(",", cleaned));
         }
+        if (cmd.webhookSigningSecret() != null) {
+            String trimmedSecret = cmd.webhookSigningSecret().trim();
+            if (trimmedSecret.isEmpty()) {
+                entity.setWebhookSigningSecret(null);
+            } else {
+                if (trimmedSecret.length() < 8 || trimmedSecret.length() > 128) {
+                    throw new IllegalArgumentException("webhookSigningSecret must be between 8 and 128 characters");
+                }
+                entity.setWebhookSigningSecret(trimmedSecret);
+            }
+        }
         entity.setUpdatedAt(Instant.now());
         TenantPolicyEntity saved = policyRepo.saveAndFlush(entity);
         EffectiveTenantPolicy effective = toEffective(saved);
@@ -186,6 +199,21 @@ public class TenantPolicyService {
                 .toList();
     }
 
+    /**
+     * Resolves a tenant's custom outbound HMAC-SHA256 webhook signing secret (if configured),
+     * falling back to the platform default secret. Never exposed via HTTP policy responses.
+     */
+    @Transactional(readOnly = true)
+    public String resolveWebhookSigningSecret(String tenantId, String defaultSecret) {
+        if (tenantId == null || tenantId.isBlank()) {
+            return defaultSecret;
+        }
+        return policyRepo.findById(tenantId.trim())
+                .map(TenantPolicyEntity::getWebhookSigningSecret)
+                .filter(s -> s != null && !s.isBlank())
+                .orElse(defaultSecret);
+    }
+
     private EffectiveTenantPolicy defaultPolicy(String tenantId) {
         return new EffectiveTenantPolicy(
                 tenantId,
@@ -196,6 +224,7 @@ public class TenantPolicyService {
                 defaultRpmLimit,
                 0.0,
                 Set.of(),
+                false,
                 false
         );
     }
@@ -216,7 +245,8 @@ public class TenantPolicyService {
                 e.getRpmLimit(),
                 e.getMonthlyBudgetUsd(),
                 models,
-                true
+                true,
+                e.getWebhookSigningSecret() != null && !e.getWebhookSigningSecret().isBlank()
         );
     }
 }

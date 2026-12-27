@@ -32,6 +32,9 @@ public class TenantPolicyEntity {
     @Column(name = "allowed_models_csv", columnDefinition = "TEXT")
     private String allowedModelsCsv;
 
+    @Column(name = "webhook_signing_secret", length = 128)
+    private String webhookSigningSecret;
+
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
@@ -57,6 +60,8 @@ public class TenantPolicyEntity {
     public void setMonthlyBudgetUsd(double monthlyBudgetUsd) { this.monthlyBudgetUsd = monthlyBudgetUsd; }
     public String getAllowedModelsCsv() { return allowedModelsCsv; }
     public void setAllowedModelsCsv(String allowedModelsCsv) { this.allowedModelsCsv = allowedModelsCsv; }
+    public String getWebhookSigningSecret() { return webhookSigningSecret; }
+    public void setWebhookSigningSecret(String webhookSigningSecret) { this.webhookSigningSecret = webhookSigningSecret; }
     public Instant getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 }

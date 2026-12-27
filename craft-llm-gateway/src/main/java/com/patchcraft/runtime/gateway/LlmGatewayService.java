@@ -103,6 +103,15 @@ public class LlmGatewayService {
         );
     }
 
+    /**
+     * Operator recovery hook: resets the primary Resilience4j circuit breaker to CLOSED and clears
+     * its sliding window metrics after upstream outage recovery.
+     */
+    public GatewayHealthSnapshot resetCircuitBreaker() {
+        primaryCircuitBreaker.reset();
+        return getGatewayHealth();
+    }
+
     public ProxyResult proxyChatCompletion(
             String taskId,
             String tenantId,

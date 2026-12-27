@@ -59,6 +59,7 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired TenantApiKeyRepository apiKeyRepository;
     @Autowired AgentTaskRepository taskRepository;
     @Autowired WebhookOutboxRepository outboxRepository;
+    @Autowired WebhookOutboxService outboxService;
     @Autowired LlmGatewayProperties llmGatewayProperties;
     @Autowired WarmSandboxPool sandboxPool;
 
@@ -1363,6 +1364,96 @@ class SecurityAndWebhookIntegrationTest {
             orchestrationService.setClock(Clock.systemUTC());
             if (origTaskId != null) orchestrationService.cancelTask(origTaskId);
             if (autoChildId != null) orchestrationService.cancelTask(autoChildId);
+        }
+    }
+
+    @Test
+    void flywayV10PerTenantWebhookSecretMasksPlaintextSignsOutboxAndFinOpsLeaderboardAndCbResetWork() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String tenantWh = "tenant-v10-webhook";
+        String userToken = jwtTokenService.issueToken(tenantWh, "sec-dev", Set.of("USER"), Duration.ofMinutes(5));
+        String customSecret = "tenant-ultra-custom-hmac-secret-2026";
+
+        java.util.concurrent.atomic.AtomicReference<String> gotSig = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> gotTs = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> gotBody = new java.util.concurrent.atomic.AtomicReference<>();
+
+        com.sun.net.httpserver.HttpServer hookServer =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        hookServer.createContext("/tenant-hook", exchange -> {
+            gotSig.set(exchange.getRequestHeaders().getFirst("X-Craft-Signature-256"));
+            gotTs.set(exchange.getRequestHeaders().getFirst("X-Craft-Timestamp"));
+            gotBody.set(new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        hookServer.start();
+
+        String taskId = null;
+        try {
+            // 1. Admin configures per-tenant custom webhook signing secret -> GET/PUT NEVER echo plaintext secret!
+            MvcResult polRes = mockMvc.perform(put("/api/system/tenants/{id}/policy", tenantWh)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"planTier": "ENTERPRISE", "webhookSigningSecret": "%s"}
+                                    """.formatted(customSecret)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.hasCustomWebhookSecret").value(true))
+                    .andReturn();
+            assertThat(polRes.getResponse().getContentAsString()).doesNotContain(customSecret);
+
+            // 2. Submit task with callback URL -> finish -> dispatch Outbox -> signed with tenant's CUSTOM secret!
+            String callbackUrl = "http://127.0.0.1:" + hookServer.getAddress().getPort() + "/tenant-hook";
+            AgentTaskEntity task = orchestrationService.submitTask(
+                    tenantWh, "local://repo", "Verify per-tenant HMAC secret", 40_000L, null, null, null, callbackUrl);
+            taskId = task.getTaskId();
+            orchestrationService.recordTokenUsage(taskId, 8000L, 0.25);
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "1.0", taskId, 1L, 1, EventType.TASK_FINISHED, Instant.now(), null, Map.of("exit_status", "Submitted")
+            ));
+
+            int delivered = outboxService.dispatchDueBatch();
+            assertThat(delivered).isGreaterThanOrEqualTo(1);
+            assertThat(gotBody.get()).contains(taskId);
+            String expectedCustomSig = WebhookOutboxService.computeSignatureHeader(gotTs.get(), gotBody.get(), customSecret);
+            assertThat(gotSig.get()).isEqualTo(expectedCustomSig);
+
+            // 3. Admin FinOps Leaderboard: non-admin -> 403; admin -> returns sorted tenants including tenantWh!
+            mockMvc.perform(get("/api/system/tenants/leaderboard")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isForbidden());
+
+            MvcResult lbRes = mockMvc.perform(get("/api/system/tenants/leaderboard")
+                            .param("sortBy", "cost")
+                            .param("limit", "20")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            assertThat(lbRes.getResponse().getContentAsString()).contains(tenantWh).contains("ENTERPRISE");
+
+            // 4. Admin Resilience4j Circuit Breaker reset: non-admin -> 403; admin -> 200 CLOSED + V4 audit!
+            mockMvc.perform(post("/api/system/gateway/circuit-breaker/reset")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(post("/api/system/gateway/circuit-breaker/reset")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.circuitBreakerState").value("CLOSED"));
+
+            mockMvc.perform(get("/api/system/audit")
+                            .param("action", "GATEWAY_CB_RESET")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+        } finally {
+            hookServer.stop(0);
+            if (taskId != null) orchestrationService.cancelTask(taskId);
+            mockMvc.perform(delete("/api/system/tenants/{id}/policy", tenantWh)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isNoContent());
         }
     }
 }

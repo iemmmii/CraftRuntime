@@ -6,6 +6,7 @@ import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus;
 import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
+import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -53,6 +54,7 @@ public class WebhookOutboxService {
     private final WebhookUrlValidator urlValidator;
     private final TransactionTemplate requiresNewTx;
     private final String signingSecret;
+    private TenantPolicyService tenantPolicyService;
     private final AtomicLong totalDelivered = new AtomicLong(0);
     private final AtomicLong totalFailedAttempts = new AtomicLong(0);
     private final AtomicLong totalDeadLettered = new AtomicLong(0);
@@ -108,6 +110,11 @@ public class WebhookOutboxService {
         } catch (Exception e) {
             throw new IllegalStateException("Failed to compute outbound HMAC-SHA256 signature", e);
         }
+    }
+
+    @Autowired(required = false)
+    public void setTenantPolicyService(TenantPolicyService tenantPolicyService) {
+        this.tenantPolicyService = tenantPolicyService;
     }
 
     public void validateCallbackUrl(String callbackUrl) {
@@ -200,11 +207,15 @@ public class WebhookOutboxService {
             try {
                 urlValidator.validateOrThrow(item.getTargetUrl());
                 String ts = String.valueOf(now.getEpochSecond());
-                String sig = computeSignatureHeader(ts, item.getPayloadJson(), signingSecret);
+                String tenantId = extractJsonField(item.getPayloadJson(), "tenant_id");
+                String effectiveSecret = (tenantPolicyService != null && tenantId != null)
+                        ? tenantPolicyService.resolveWebhookSigningSecret(tenantId, signingSecret)
+                        : signingSecret;
+                String sig = computeSignatureHeader(ts, item.getPayloadJson(), effectiveSecret);
                 Map<String, String> headers = new LinkedHashMap<>();
                 headers.put("X-Craft-Timestamp", ts);
                 headers.put("X-Craft-Signature-256", sig);
-                String traceparent = extractTraceparent(item.getPayloadJson());
+                String traceparent = extractJsonField(item.getPayloadJson(), "traceparent");
                 if (traceparent != null) {
                     headers.put("traceparent", traceparent);
                 }
@@ -348,14 +359,14 @@ public class WebhookOutboxService {
         return new BatchReplayResult(deadLetters.size(), replayedIds);
     }
 
-    private String extractTraceparent(String payloadJson) {
-        if (payloadJson == null || !payloadJson.contains("traceparent")) {
+    private String extractJsonField(String payloadJson, String fieldName) {
+        if (payloadJson == null || !payloadJson.contains(fieldName)) {
             return null;
         }
         try {
             var node = objectMapper.readTree(payloadJson);
-            String tp = node.path("traceparent").asText("");
-            return tp.isBlank() ? null : tp;
+            String val = node.path(fieldName).asText("");
+            return val.isBlank() ? null : val;
         } catch (Exception ignored) {
             return null;
         }

@@ -228,6 +228,19 @@ public class RegistryAndMetricsController {
         return llmUsageLedgerService.getGlobalReport();
     }
 
+    @GetMapping("/api/system/tenants/leaderboard")
+    public List<TaskOrchestrationService.TenantLeaderboardEntry> tenantFinOpsLeaderboard(
+            @RequestParam(defaultValue = "cost") String sortBy,
+            @RequestParam(defaultValue = "20") int limit
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect tenant FinOps leaderboard");
+            }
+        });
+        return orchestrationService.getTenantLeaderboard(sortBy, limit, llmUsageLedgerService.getReportsByTenant());
+    }
+
     @GetMapping("/api/system/audit")
     public Page<AuditLogEntity> searchAuditLogs(
             @RequestParam(required = false) String tenantId,
@@ -251,6 +264,24 @@ public class RegistryAndMetricsController {
             }
         });
         return gatewayService.getGatewayHealth();
+    }
+
+    @PostMapping("/api/system/gateway/circuit-breaker/reset")
+    public LlmGatewayService.GatewayHealthSnapshot resetGatewayCircuitBreaker() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to reset LLM gateway circuit breaker");
+            }
+        });
+        LlmGatewayService.GatewayHealthSnapshot snap = gatewayService.resetCircuitBreaker();
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "GATEWAY_CB_RESET",
+                "craft-llm-primary",
+                Map.of("state", snap.circuitBreakerState(), "total_requests", snap.totalRequests())
+        );
+        return snap;
     }
 
     @PostMapping("/api/system/drain")
