@@ -122,7 +122,8 @@ public class CraftRuntimeConfig {
     public io.micrometer.core.instrument.binder.MeterBinder craftRuntimeOperationalMetrics(
             WebhookOutboxService outboxService,
             DrainStateManager drainStateManager,
-            SseEventBroadcaster sseBroadcaster
+            SseEventBroadcaster sseBroadcaster,
+            AgentTaskRepository taskRepo
     ) {
         return registry -> {
             io.micrometer.core.instrument.FunctionCounter.builder(
@@ -146,6 +147,10 @@ public class CraftRuntimeConfig {
             io.micrometer.core.instrument.FunctionCounter.builder(
                             "craft.sse.events_broadcast", sseBroadcaster, SseEventBroadcaster::getTotalEventsBroadcast)
                     .description("Total real-time agent events broadcast to live SSE subscribers")
+                    .register(registry);
+            Gauge.builder("craft.queue.pending_tasks", taskRepo,
+                            repo -> repo.countByStatus(com.patchcraft.runtime.common.contract.TaskStatus.PENDING))
+                    .description("Queued PENDING tasks awaiting sandbox pool capacity")
                     .register(registry);
         };
     }

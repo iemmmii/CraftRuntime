@@ -389,6 +389,22 @@ public class WarmSandboxPool implements AutoCloseable {
         return reaped;
     }
 
+    public boolean hasAvailableCapacity() {
+        lock.lock();
+        try {
+            if (closed) {
+                return false;
+            }
+            if (!warmIdle.isEmpty()) {
+                return true;
+            }
+            int currentTotal = warmIdle.size() + activeLeases.size() + creatingCount + releasingCount;
+            return currentTotal < props.getMaxTotal();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public SandboxPoolMetrics metrics() {
         lock.lock();
         try {

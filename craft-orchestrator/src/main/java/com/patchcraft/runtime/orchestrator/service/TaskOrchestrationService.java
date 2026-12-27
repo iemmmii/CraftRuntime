@@ -209,6 +209,26 @@ public class TaskOrchestrationService {
             Integer priority,
             List<String> tags
     ) {
+        return submitTask(
+                tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl,
+                primaryModel, policy, callbackUrl, idempotencyKey, priority, tags, false
+        );
+    }
+
+    public AgentTaskEntity submitTask(
+            String tenantId,
+            String repoUrl,
+            String problemStatement,
+            Long tokenBudget,
+            String llmProxyBaseUrl,
+            String primaryModel,
+            PolicyConfig policy,
+            String callbackUrl,
+            String idempotencyKey,
+            Integer priority,
+            List<String> tags,
+            boolean queueIfPoolFull
+    ) {
         String cleanCallback = (callbackUrl != null && !callbackUrl.isBlank()) ? callbackUrl.trim() : null;
         if (cleanCallback != null) {
             webhookOutboxService.validateCallbackUrl(cleanCallback);
@@ -261,10 +281,21 @@ public class TaskOrchestrationService {
             throw dupEx;
         }
 
+        if (queueIfPoolFull && !sandboxPool.hasAvailableCapacity()) {
+            // Backpressure admission: persist task cleanly in PENDING priority queue instead of failing fast
+            return claimed;
+        }
+
         // Borrow sandbox container strictly outside DB transaction so HikariCP connections never stall on Docker I/O
         SandboxLease lease;
         try {
             lease = sandboxPool.borrow(taskId);
+        } catch (com.patchcraft.runtime.common.exception.SandboxPoolExhaustedException exhaustedEx) {
+            if (queueIfPoolFull) {
+                return claimed;
+            }
+            markTaskFailedOutOfTx(taskId);
+            throw exhaustedEx;
         } catch (RuntimeException borrowEx) {
             markTaskFailedOutOfTx(taskId);
             throw borrowEx;
@@ -1119,6 +1150,135 @@ public class TaskOrchestrationService {
             return requestedTokenBudget;
         }
         return Math.min(120_000L, policy.maxTokenBudgetPerTask());
+    }
+
+    public record QueuedTaskBrief(
+            String taskId,
+            String tenantId,
+            int priority,
+            String tagsCsv,
+            Instant createdAt
+    ) {}
+
+    public record QueueStatusSnapshot(
+            long queuedCount,
+            Map<Integer, Long> queuedByPriority,
+            int poolActive,
+            int poolWarmIdle,
+            int poolMaxTotal,
+            List<QueuedTaskBrief> topQueuedTasks
+    ) {}
+
+    @Transactional(readOnly = true)
+    public QueueStatusSnapshot getQueueStatus() {
+        List<AgentTaskEntity> pending = taskRepo.findByStatusOrderByPriorityAscCreatedAtAsc(TaskStatus.PENDING);
+        Map<Integer, Long> byPriority = new LinkedHashMap<>();
+        List<QueuedTaskBrief> top = new ArrayList<>();
+        for (AgentTaskEntity t : pending) {
+            byPriority.merge(t.getPriority(), 1L, Long::sum);
+            if (top.size() < 20) {
+                top.add(new QueuedTaskBrief(
+                        t.getTaskId(), t.getTenantId(), t.getPriority(), t.getTagsCsv(), t.getCreatedAt()));
+            }
+        }
+        var poolMetrics = sandboxPool.metrics();
+        return new QueueStatusSnapshot(
+                pending.size(),
+                byPriority,
+                poolMetrics.activeLeaseCount(),
+                poolMetrics.warmIdleCount(),
+                poolMetrics.maxTotal(),
+                top
+        );
+    }
+
+    /**
+     * Cluster leader-elected scheduled promotion of queued PENDING tasks ordered by
+     * priority ASC (1=highest) then createdAt ASC (Flyway V7 idx_task_status_priority).
+     */
+    @Scheduled(fixedDelayString = "${craft.queue.promoter-interval-ms:5000}")
+    public void scheduledPromoteQueuedTasks() {
+        leaseLock.runWithLease(
+                "craft:lock:priority-queue-promoter",
+                Duration.ofSeconds(15),
+                this::promoteQueuedPendingTasks
+        );
+    }
+
+    /**
+     * Promotes queued PENDING tasks into RUNNING in strict priority order while sandbox pool capacity permits.
+     * Borrows sandboxes outside DB transactions and recycles cleanly if a task was concurrently cancelled or claimed.
+     */
+    public int promoteQueuedPendingTasks() {
+        List<AgentTaskEntity> candidates = readOnlyTx.execute(
+                s -> taskRepo.findByStatusOrderByPriorityAscCreatedAtAsc(TaskStatus.PENDING));
+        if (candidates == null || candidates.isEmpty()) {
+            return 0;
+        }
+        int promoted = 0;
+        for (AgentTaskEntity candidate : candidates) {
+            if (!sandboxPool.hasAvailableCapacity()) {
+                break;
+            }
+            SandboxLease lease;
+            try {
+                lease = sandboxPool.borrow(candidate.getTaskId());
+            } catch (com.patchcraft.runtime.common.exception.SandboxPoolExhaustedException exhausted) {
+                break;
+            }
+
+            AgentTaskEntity activated;
+            try {
+                activated = requiresNewTx.execute(status -> {
+                    Optional<AgentTaskEntity> freshOpt = taskRepo.findById(candidate.getTaskId());
+                    if (freshOpt.isEmpty() || freshOpt.get().getStatus() != TaskStatus.PENDING) {
+                        return null;
+                    }
+                    AgentTaskEntity fresh = freshOpt.get();
+                    transition(fresh, TaskStatus.ALLOCATING);
+                    fresh.setContainerId(lease.containerId());
+                    transition(fresh, TaskStatus.RUNNING);
+                    return taskRepo.saveAndFlush(fresh);
+                });
+            } catch (ConcurrencyFailureException conflict) {
+                sandboxPool.release(lease.containerId(), true);
+                continue;
+            } catch (RuntimeException txEx) {
+                sandboxPool.release(lease.containerId(), true);
+                throw txEx;
+            }
+
+            if (activated == null) {
+                // Task was cancelled or claimed concurrently; recycle container with zero leak
+                sandboxPool.release(lease.containerId(), true);
+                continue;
+            }
+
+            LlmConfig llmConfig = new LlmConfig(
+                    defaultProxyBaseUrl,
+                    "internal-scoped-token",
+                    defaultPrimaryModel,
+                    defaultFastModel
+            );
+            TaskCommand cmd = TaskCommand.start(
+                    activated.getTaskId(),
+                    activated.getTenantId(),
+                    lease.containerId(),
+                    activated.getProblemStatement(),
+                    llmConfig,
+                    new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, activated.getTokenBudget()), 3.0, 60),
+                    PolicyConfig.defaults()
+            );
+            try {
+                commandDispatcher.dispatch(cmd);
+            } catch (RuntimeException dispatchEx) {
+                sandboxPool.release(lease.containerId(), false);
+                markTaskFailedOutOfTx(activated.getTaskId());
+                throw dispatchEx;
+            }
+            promoted++;
+        }
+        return promoted;
     }
 
     /**

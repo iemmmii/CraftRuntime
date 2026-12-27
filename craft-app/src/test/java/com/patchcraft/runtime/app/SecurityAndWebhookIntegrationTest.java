@@ -16,6 +16,7 @@ import com.patchcraft.runtime.orchestrator.repository.TenantApiKeyRepository;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
+import com.patchcraft.runtime.sandbox.WarmSandboxPool;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -55,6 +56,7 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired TenantPolicyService tenantPolicyService;
     @Autowired TenantApiKeyRepository apiKeyRepository;
     @Autowired LlmGatewayProperties llmGatewayProperties;
+    @Autowired WarmSandboxPool sandboxPool;
 
     @AfterEach
     void tearDown() {
@@ -1163,6 +1165,93 @@ class SecurityAndWebhookIntegrationTest {
         } finally {
             llmGatewayProperties.setUpstreamBaseUrl(origUpstream);
             mockUpstream.stop(0);
+        }
+    }
+
+    @Test
+    void priorityBackpressureQueuePromotesP1AheadOfP9WhenPoolCapacityFreesUp() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String userToken = jwtTokenService.issueToken("tenant-pqueue", "dev-q", Set.of("USER"), Duration.ofMinutes(5));
+
+        int maxTotal = sandboxPool.metrics().maxTotal();
+        java.util.List<String> fillerTaskIds = new java.util.ArrayList<>();
+        String lowPrioId = null;
+        String urgentPrioId = null;
+
+        try {
+            // 1. Fill all sandbox pool slots across distinct filler tenants so pool has zero free capacity
+            while (sandboxPool.hasAvailableCapacity() && fillerTaskIds.size() < maxTotal + 2) {
+                AgentTaskEntity filler = orchestrationService.submitTask(
+                        "tenant-fill-" + fillerTaskIds.size(),
+                        "local://repo",
+                        "Pool saturation filler #" + fillerTaskIds.size(),
+                        20_000L, null, null, null
+                );
+                fillerTaskIds.add(filler.getTaskId());
+            }
+            assertThat(sandboxPool.hasAvailableCapacity()).isFalse();
+
+            // 2. Submit P9 (low) first, then P1 (urgent) with queueIfPoolFull=true -> BOTH stay cleanly PENDING!
+            MvcResult lowRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-pqueue", "problemStatement": "Low prio refactor", "priority": 9, "tags": ["queued"], "queueIfPoolFull": true}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.status").value("PENDING"))
+                    .andReturn();
+            lowPrioId = objectMapper.readTree(lowRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            MvcResult urgentRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-pqueue", "problemStatement": "Urgent P0 hotfix", "priority": 1, "tags": ["queued"], "queueIfPoolFull": true}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.status").value("PENDING"))
+                    .andReturn();
+            urgentPrioId = objectMapper.readTree(urgentRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            // 3. Non-admin cannot inspect /api/system/queue -> 403; Admin sees P1 first in priority order!
+            mockMvc.perform(get("/api/system/queue")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(get("/api/system/queue")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.queuedCount").value(2))
+                    .andExpect(jsonPath("$.topQueuedTasks[0].taskId").value(urgentPrioId))
+                    .andExpect(jsonPath("$.topQueuedTasks[0].priority").value(1))
+                    .andExpect(jsonPath("$.topQueuedTasks[1].taskId").value(lowPrioId));
+
+            // 4. Release EXACTLY ONE active filler slot and invoke /api/system/queue/promote -> P1 wins, P9 stays PENDING!
+            String releasedFiller = fillerTaskIds.remove(0);
+            orchestrationService.cancelTask(releasedFiller);
+
+            mockMvc.perform(post("/api/system/queue/promote")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.promotedCount").value(1))
+                    .andExpect(jsonPath("$.queueStatus.queuedCount").value(1));
+
+            assertThat(orchestrationService.getTask(urgentPrioId).getStatus()).isEqualTo(TaskStatus.RUNNING);
+            assertThat(orchestrationService.getTask(lowPrioId).getStatus()).isEqualTo(TaskStatus.PENDING);
+
+            // 5. Micrometer/Prometheus gauge craft.queue.pending_tasks reports exact remaining queued count (1.0)!
+            mockMvc.perform(get("/actuator/metrics/craft.queue.pending_tasks"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value("craft.queue.pending_tasks"))
+                    .andExpect(jsonPath("$.measurements[0].value").value(1.0));
+        } finally {
+            if (urgentPrioId != null) orchestrationService.cancelTask(urgentPrioId);
+            if (lowPrioId != null) orchestrationService.cancelTask(lowPrioId);
+            for (String fid : fillerTaskIds) {
+                orchestrationService.cancelTask(fid);
+            }
         }
     }
 }

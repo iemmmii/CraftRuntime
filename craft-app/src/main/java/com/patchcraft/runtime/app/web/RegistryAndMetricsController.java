@@ -138,6 +138,35 @@ public class RegistryAndMetricsController {
         return orchestrationService.getSystemAnalytics();
     }
 
+    @GetMapping("/api/system/queue")
+    public TaskOrchestrationService.QueueStatusSnapshot queueStatus() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect priority waiting queue");
+            }
+        });
+        return orchestrationService.getQueueStatus();
+    }
+
+    @PostMapping("/api/system/queue/promote")
+    public Map<String, Object> triggerQueuePromotion() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to trigger queue promotion");
+            }
+        });
+        int promoted = orchestrationService.promoteQueuedPendingTasks();
+        var status = orchestrationService.getQueueStatus();
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "QUEUE_PROMOTED",
+                "cluster",
+                Map.of("promoted_count", promoted, "remaining_queued", status.queuedCount())
+        );
+        return Map.of("promotedCount", promoted, "queueStatus", status);
+    }
+
     @PostMapping("/api/system/watchdog/sweep")
     public Map<String, Object> triggerWatchdogSweep() {
         TenantContext.current().ifPresent(principal -> {

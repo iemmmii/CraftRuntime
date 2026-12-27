@@ -60,7 +60,8 @@ public class TaskController {
             PolicyConfig policy,
             String callbackUrl,
             Integer priority,
-            List<String> tags
+            List<String> tags,
+            Boolean queueIfPoolFull
     ) {}
 
     public record ForkTaskRequest(
@@ -99,7 +100,8 @@ public class TaskController {
                 req.callbackUrl(),
                 idempotencyKey,
                 req.priority(),
-                req.tags()
+                req.tags(),
+                Boolean.TRUE.equals(req.queueIfPoolFull())
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         auditLogService.record(
