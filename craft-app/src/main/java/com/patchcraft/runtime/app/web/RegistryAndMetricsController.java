@@ -110,6 +110,38 @@ public class RegistryAndMetricsController {
         return outboxService.listRecent();
     }
 
+    @GetMapping("/api/system/outbox/summary")
+    public WebhookOutboxService.OutboxSummary outboxSummary() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect outbox summary");
+            }
+        });
+        return outboxService.getOutboxSummary();
+    }
+
+    @GetMapping("/api/system/events/search")
+    public Page<com.patchcraft.runtime.orchestrator.entity.AgentEventEntity> searchSystemEvents(
+            @RequestParam(required = false) com.patchcraft.runtime.common.contract.EventType eventType,
+            @RequestParam(required = false) String taskId,
+            @RequestParam(required = false) String traceId,
+            @RequestParam(required = false) Integer sinceMinutes,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to search global events");
+            }
+        });
+        return orchestrationService.searchSystemEvents(eventType, taskId, traceId, sinceMinutes, page, size);
+    }
+
+    @GetMapping("/api/system/plan-tiers")
+    public List<TenantPolicyService.PlanTierPreset> listPlanTierPresets() {
+        return tenantPolicyService.listPlanTierPresets();
+    }
+
     @PostMapping("/api/system/outbox/{outboxId}/replay")
     public WebhookOutboxEntity replayOutboxDeadLetter(@PathVariable Long outboxId) {
         TenantContext.current().ifPresent(principal -> {

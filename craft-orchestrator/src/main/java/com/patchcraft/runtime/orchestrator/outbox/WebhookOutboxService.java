@@ -304,6 +304,29 @@ public class WebhookOutboxService {
         return work.get();
     }
 
+    public record OutboxSummary(
+            Map<String, Long> countByStatus,
+            long totalDelivered,
+            long totalFailedAttempts,
+            long totalDeadLettered,
+            double deliverySuccessRatePct
+    ) {}
+
+    @Transactional(readOnly = true)
+    public OutboxSummary getOutboxSummary() {
+        Map<String, Long> byStatus = new LinkedHashMap<>();
+        for (WebhookOutboxStatus st : WebhookOutboxStatus.values()) {
+            byStatus.put(st.name(), outboxRepo.countByStatus(st));
+        }
+        long delivered = totalDelivered.get();
+        long failed = totalFailedAttempts.get();
+        long totalAttempts = delivered + failed;
+        double rate = totalAttempts > 0
+                ? Math.round((delivered * 10000.0) / totalAttempts) / 100.0
+                : 100.0;
+        return new OutboxSummary(byStatus, delivered, failed, totalDeadLettered.get(), rate);
+    }
+
     @Transactional(readOnly = true)
     public List<WebhookOutboxEntity> listRecent() {
         return outboxRepo.findTop20ByOrderByCreatedAtDesc();

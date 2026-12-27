@@ -81,6 +81,31 @@ public class TaskController {
             String tag
     ) {}
 
+    public record UpdateTaskMetadataRequest(
+            Integer priority,
+            List<String> tags
+    ) {}
+
+    public record BatchSubmitRequest(
+            List<SubmitTaskRequest> tasks,
+            Boolean continueOnError
+    ) {}
+
+    public record BatchSubmitItemResult(
+            int index,
+            boolean ok,
+            String taskId,
+            String status,
+            String error
+    ) {}
+
+    public record BatchSubmitResult(
+            int requestedCount,
+            int submittedCount,
+            int failedCount,
+            List<BatchSubmitItemResult> results
+    ) {}
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public AgentTaskEntity submitTask(
@@ -271,6 +296,88 @@ public class TaskController {
                 Map.of("parent_task_id", taskId, "priority", retried.getPriority())
         );
         return retried;
+    }
+
+    @PostMapping("/batch")
+    public BatchSubmitResult submitTaskBatch(@RequestBody BatchSubmitRequest req) {
+        if (drainStateManager.isDraining()) {
+            throw new DrainStateManager.NodeDrainingException("CraftRuntime node is draining for rolling upgrade");
+        }
+        if (req == null || req.tasks() == null || req.tasks().isEmpty()) {
+            throw new IllegalArgumentException("Batch submission requires a non-empty 'tasks' list");
+        }
+        if (req.tasks().size() > 25) {
+            throw new IllegalArgumentException("Batch submission supports at most 25 tasks per request");
+        }
+        boolean continueOnError = !Boolean.FALSE.equals(req.continueOnError());
+        List<BatchSubmitItemResult> items = new java.util.ArrayList<>();
+        int okCount = 0;
+        int failCount = 0;
+        for (int i = 0; i < req.tasks().size(); i++) {
+            SubmitTaskRequest item = req.tasks().get(i);
+            try {
+                if (item == null || item.tenantId() == null || item.tenantId().isBlank()
+                        || item.problemStatement() == null || item.problemStatement().isBlank()) {
+                    throw new IllegalArgumentException("Each batch item requires non-blank tenantId and problemStatement");
+                }
+                TenantContext.assertTenantAccess(item.tenantId());
+                AgentTaskEntity created = orchestrationService.submitTask(
+                        item.tenantId(),
+                        item.repoUrl(),
+                        item.problemStatement(),
+                        item.tokenBudget(),
+                        null,
+                        item.primaryModel(),
+                        item.policy(),
+                        item.callbackUrl(),
+                        null,
+                        item.priority(),
+                        item.tags(),
+                        Boolean.TRUE.equals(item.queueIfPoolFull()),
+                        item.maxRetries(),
+                        item.timeoutSeconds()
+                );
+                budgetTracker.setBudget(created.getTaskId(), created.getTokenBudget());
+                items.add(new BatchSubmitItemResult(i, true, created.getTaskId(), created.getStatus().name(), null));
+                okCount++;
+            } catch (RuntimeException ex) {
+                if (!continueOnError) {
+                    throw ex;
+                }
+                items.add(new BatchSubmitItemResult(i, false, null, null, ex.getMessage()));
+                failCount++;
+            }
+        }
+        auditLogService.record(
+                TenantContext.current().map(p -> p.tenantId()).orElse("system"),
+                TenantContext.currentActor(),
+                "TASKS_BATCH_SUBMITTED",
+                "batch:" + req.tasks().size(),
+                Map.of("requested", req.tasks().size(), "submitted", okCount, "failed", failCount)
+        );
+        return new BatchSubmitResult(req.tasks().size(), okCount, failCount, items);
+    }
+
+    @PatchMapping("/{taskId}/metadata")
+    public AgentTaskEntity updateTaskMetadata(
+            @PathVariable String taskId,
+            @RequestBody UpdateTaskMetadataRequest req
+    ) {
+        AgentTaskEntity existing = orchestrationService.getTask(taskId);
+        TenantContext.assertTenantAccess(existing.getTenantId());
+        AgentTaskEntity updated = orchestrationService.updateTaskMetadata(
+                taskId,
+                req != null ? req.priority() : null,
+                req != null ? req.tags() : null
+        );
+        auditLogService.record(
+                updated.getTenantId(),
+                TenantContext.currentActor(),
+                "TASK_METADATA_UPDATED",
+                taskId,
+                Map.of("priority", updated.getPriority(), "tags", updated.getTagsCsv() != null ? updated.getTagsCsv() : "")
+        );
+        return updated;
     }
 
     @PostMapping("/{taskId}/cancel")

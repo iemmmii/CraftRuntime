@@ -39,6 +39,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -1673,6 +1674,107 @@ class SecurityAndWebhookIntegrationTest {
             mockMvc.perform(delete("/api/system/tenants/{id}/policy", tenantAdm)
                             .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
                     .andExpect(status().isNoContent());
+        }
+    }
+
+    @Test
+    void metadataPriorityEscalationSystemEventSearchOutboxSummaryBatchSubmitAndPlanTiersWork() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String tenantOp = "tenant-ops-c27";
+        String userToken = jwtTokenService.issueToken(tenantOp, "sre-alice", Set.of("USER"), Duration.ofMinutes(5));
+        String otherToken = jwtTokenService.issueToken("tenant-other-c27", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        java.util.List<String> createdIds = new java.util.ArrayList<>();
+        try {
+            // 1. Plan tier presets catalog returns FREE/STARTER/PRO/ENTERPRISE
+            mockMvc.perform(get("/api/system/plan-tiers")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.length()").value(4))
+                    .andExpect(jsonPath("$[0].planTier").value("FREE"));
+
+            // 2. Batch task submit with continueOnError=true: 2 valid + 1 cross-tenant item (rejected cleanly!)
+            MvcResult batchRes = mockMvc.perform(post("/api/tasks/batch")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "continueOnError": true,
+                                      "tasks": [
+                                        {"tenantId": "tenant-ops-c27", "problemStatement": "Batch item 1", "priority": 8, "tags": ["ci"]},
+                                        {"tenantId": "tenant-other-c27", "problemStatement": "Cross-tenant hijack"},
+                                        {"tenantId": "tenant-ops-c27", "problemStatement": "Batch item 2", "priority": 6, "tags": ["ci"]}
+                                      ]
+                                    }
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.requestedCount").value(3))
+                    .andExpect(jsonPath("$.submittedCount").value(2))
+                    .andExpect(jsonPath("$.failedCount").value(1))
+                    .andExpect(jsonPath("$.results[0].ok").value(true))
+                    .andExpect(jsonPath("$.results[1].ok").value(false))
+                    .andExpect(jsonPath("$.results[2].ok").value(true))
+                    .andReturn();
+            var batchJson = objectMapper.readTree(batchRes.getResponse().getContentAsString());
+            String t1 = batchJson.path("results").get(0).path("taskId").asText();
+            String t2 = batchJson.path("results").get(2).path("taskId").asText();
+            createdIds.add(t1);
+            createdIds.add(t2);
+
+            // 3. PATCH /api/tasks/{id}/metadata escalates priority P8 -> P1 & updates tags; cross-tenant -> 403
+            mockMvc.perform(patch("/api/tasks/{id}/metadata", t1)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"priority": 1}
+                                    """))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(patch("/api/tasks/{id}/metadata", t1)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"priority": 1, "tags": ["escalated", "p0"]}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.priority").value(1))
+                    .andExpect(jsonPath("$.tagsCsv").value(",escalated,p0,"));
+
+            // 4. Global Event Search filters DOOM_LOOP_DETECTED by traceId; non-admin -> 403
+            String traceProbe = "trc27aabbccddeeff001122334455667";
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "1.0", t1, 1L, 3, EventType.DOOM_LOOP_DETECTED, Instant.now(), traceProbe,
+                    Map.of("trigger", "repeated_command")
+            ));
+
+            mockMvc.perform(get("/api/system/events/search")
+                            .param("eventType", "DOOM_LOOP_DETECTED")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(get("/api/system/events/search")
+                            .param("eventType", "DOOM_LOOP_DETECTED")
+                            .param("traceId", traceProbe)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(1))
+                    .andExpect(jsonPath("$.content[0].taskId").value(t1));
+
+            // 5. Outbox Summary endpoint: non-admin -> 403; admin -> 200 with countByStatus & deliverySuccessRatePct
+            mockMvc.perform(get("/api/system/outbox/summary")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                    .andExpect(status().isForbidden());
+
+            mockMvc.perform(get("/api/system/outbox/summary")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.countByStatus.DELIVERED").isNumber())
+                    .andExpect(jsonPath("$.deliverySuccessRatePct").isNumber());
+        } finally {
+            for (String id : createdIds) {
+                orchestrationService.cancelTask(id);
+            }
         }
     }
 }

@@ -872,6 +872,54 @@ public class TaskOrchestrationService {
         return new TaskLineageGraph(root.getTaskId(), taskId, nodes.size(), nodes);
     }
 
+    /**
+     * Dynamically updates priority (for non-terminal tasks, enabling live queue escalation)
+     * and/or validated tags on an existing task.
+     */
+    @Transactional
+    public AgentTaskEntity updateTaskMetadata(String taskId, Integer priority, List<String> tags) {
+        AgentTaskEntity task = requireTask(taskId);
+        if (priority != null) {
+            if (priority < 1 || priority > 10) {
+                throw new IllegalArgumentException("priority must be between 1 (highest) and 10 (lowest)");
+            }
+            if (task.getStatus().isTerminal()) {
+                throw new IllegalArgumentException(
+                        "Cannot change priority on terminal task (status=" + task.getStatus() + ")");
+            }
+            task.setPriority(priority);
+        }
+        if (tags != null) {
+            task.setTagsCsv(normalizeTagsCsv(tags));
+        }
+        return taskRepo.saveAndFlush(task);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<AgentEventEntity> searchSystemEvents(
+            EventType eventType,
+            String taskId,
+            String traceId,
+            Integer sinceMinutes,
+            int page,
+            int size
+    ) {
+        String cleanTask = (taskId != null && !taskId.isBlank()) ? taskId.trim() : null;
+        String cleanTrace = (traceId != null && !traceId.isBlank()) ? traceId.trim() : null;
+        Instant since = (sinceMinutes != null && sinceMinutes > 0)
+                ? clock.instant().minus(Duration.ofMinutes(sinceMinutes))
+                : null;
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(100, Math.max(1, size));
+        return eventRepo.searchSystemEvents(
+                eventType,
+                cleanTask,
+                cleanTrace,
+                since,
+                PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAt", "id"))
+        );
+    }
+
     @Transactional(readOnly = true)
     public AgentTaskEntity getTask(String taskId) {
         return requireTask(taskId);

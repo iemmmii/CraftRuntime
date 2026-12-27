@@ -48,6 +48,24 @@ public class TenantPolicyService {
         }
     }
 
+    public record PlanTierPreset(
+            String planTier,
+            int maxActiveTasks,
+            long maxTokenBudgetPerTask,
+            int rpmLimit,
+            double monthlyBudgetUsd,
+            String description
+    ) {}
+
+    public List<PlanTierPreset> listPlanTierPresets() {
+        return List.of(
+                new PlanTierPreset("FREE", 2, 50_000L, 10, 5.0, "Evaluation tier with tight concurrency & spend guardrails"),
+                new PlanTierPreset("STARTER", 8, 120_000L, 60, 50.0, "Small engineering team preset"),
+                new PlanTierPreset("PRO", 32, 500_000L, 300, 500.0, "Production CI/CD & multi-repo automation"),
+                new PlanTierPreset("ENTERPRISE", 256, 2_000_000L, 2_000, 0.0, "Dedicated high-throughput enterprise cluster (unlimited USD cap)")
+        );
+    }
+
     public record UpsertPolicyCommand(
             String planTier,
             Boolean enabled,
