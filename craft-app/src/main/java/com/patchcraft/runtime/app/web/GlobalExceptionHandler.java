@@ -97,6 +97,14 @@ public class GlobalExceptionHandler {
         ));
     }
 
+    @ExceptionHandler(java.util.NoSuchElementException.class)
+    public ResponseEntity<Map<String, Object>> handleNotFound(java.util.NoSuchElementException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                "error", "NOT_FOUND",
+                "message", ex.getMessage() != null ? ex.getMessage() : "Resource not found"
+        ));
+    }
+
     @ExceptionHandler({IllegalArgumentException.class, CraftRuntimeException.class})
     public ResponseEntity<Map<String, Object>> handleBadRequest(RuntimeException ex) {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of(

@@ -63,6 +63,13 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
     @Query("SELECT COALESCE(SUM(t.costUsd), 0.0) FROM AgentTaskEntity t WHERE t.tenantId = :tenantId")
     double sumCostUsdByTenantId(@Param("tenantId") String tenantId);
 
+    @Query("SELECT DISTINCT t.tenantId FROM AgentTaskEntity t")
+    List<String> findDistinctTenantIds();
+
+    long countByTenantIdAndCreatedAtAfter(String tenantId, Instant after);
+
+    long countByTenantIdAndStatusAndCreatedAtAfter(String tenantId, TaskStatus status, Instant after);
+
     /**
      * Atomic row-level token & cost accumulation eliminating read-modify-write lost updates
      * and avoiding @Version optimistic lock contention during parallel subagent LLM calls.

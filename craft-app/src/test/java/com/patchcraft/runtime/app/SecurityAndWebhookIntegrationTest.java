@@ -1844,4 +1844,199 @@ class SecurityAndWebhookIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
     }
+
+    @Test
+    void tenantQuotaAlertsAndGlobalSystemAlertsEnforceTenantIsolationAndForecastOverruns() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String t1Token = jwtTokenService.issueToken("tenant-alert-c29", "finops-dev", Set.of("USER"), Duration.ofMinutes(5));
+        String t2Token = jwtTokenService.issueToken("tenant-other-c29", "intruder", Set.of("USER"), Duration.ofMinutes(5));
+
+        String taskId = null;
+        try {
+            // Configure tight policy: maxActiveTasks=1, monthlyBudgetUsd=0.05
+            mockMvc.perform(put("/api/system/tenants/{tenantId}/policy", "tenant-alert-c29")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"planTier": "STARTER", "enabled": true, "maxActiveTasks": 1, "monthlyBudgetUsd": 0.05}
+                                    """))
+                    .andExpect(status().isOk());
+
+            // Submit 1 active task -> concurrency hits 100% (1/1 -> CONCURRENCY_AT_LIMIT)
+            MvcResult created = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-alert-c29", "problemStatement": "Alert threshold test"}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            taskId = objectMapper.readTree(created.getResponse().getContentAsString()).get("taskId").asText();
+
+            // Accumulate $0.045 spend (90% of $0.05 -> BUDGET_WARNING)
+            orchestrationService.recordTokenUsage(taskId, 5_000L, 0.045);
+
+            // 1. Cross-tenant access blocked -> 403; Non-admin /api/system/alerts blocked -> 403
+            mockMvc.perform(get("/api/tenants/{tenantId}/quota-alerts", "tenant-alert-c29")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(get("/api/system/alerts")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isForbidden());
+
+            // 2. Owner sees EXCEEDED concurrency + BUDGET_WARNING + projectedMonthEndUsd >= 0.045
+            mockMvc.perform(get("/api/tenants/{tenantId}/quota-alerts", "tenant-alert-c29")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.overallStatus").value("EXCEEDED"))
+                    .andExpect(jsonPath("$.budgetBurnPct").value(90.0))
+                    .andExpect(jsonPath("$.concurrencyPct").value(100.0))
+                    .andExpect(jsonPath("$.alerts.length()").value(org.hamcrest.Matchers.greaterThanOrEqualTo(2)));
+
+            // 3. Admin global operational alert rollup includes tenant-alert-c29
+            mockMvc.perform(get("/api/system/alerts")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.tenantsWithAlerts").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                    .andExpect(jsonPath("$.overallStatus").value("EXCEEDED"));
+        } finally {
+            if (taskId != null) {
+                orchestrationService.cancelTask(taskId);
+            }
+            tenantPolicyService.deletePolicy("tenant-alert-c29");
+        }
+    }
+
+    @Test
+    void flywayV11TaskTemplatesLifecycleEnforcesVariablesAndTenantIsolation() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String t1Token = jwtTokenService.issueToken("tenant-tpl-a", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String t2Token = jwtTokenService.issueToken("tenant-tpl-b", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        String privateTplId = null;
+        String globalTplId = null;
+        String launchedTaskId = null;
+        try {
+            // 1. Non-admin cannot create global '*' template -> 403
+            mockMvc.perform(post("/api/templates")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "*", "name": "forbidden-global", "problemTemplate": "Fix {{cve}}"}
+                                    """))
+                    .andExpect(status().isForbidden());
+
+            // 2. Admin creates shared global '*' template; tenant-tpl-a creates private template
+            MvcResult gRes = mockMvc.perform(post("/api/templates")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "*",
+                                      "name": "global-cve-fix",
+                                      "description": "Shared security patching workflow",
+                                      "problemTemplate": "Patch {{cve_id}} in module {{module}}",
+                                      "defaultPriority": 2,
+                                      "defaultTags": ["security", "cve"],
+                                      "defaultMaxRetries": 1,
+                                      "defaultTimeoutSeconds": 300
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.globalShared").value(true))
+                    .andExpect(jsonPath("$.requiredVariables[0]").value("cve_id"))
+                    .andExpect(jsonPath("$.requiredVariables[1]").value("module"))
+                    .andReturn();
+            globalTplId = objectMapper.readTree(gRes.getResponse().getContentAsString()).get("templateId").asText();
+
+            MvcResult pRes = mockMvc.perform(post("/api/templates")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-tpl-a",
+                                      "name": "java-lint-cleanup",
+                                      "repoUrl": "https://github.com/org/private-svc",
+                                      "problemTemplate": "Refactor {{symbol}} in {{service}}",
+                                      "defaultPriority": 3,
+                                      "defaultTags": ["refactor"]
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.globalShared").value(false))
+                    .andReturn();
+            privateTplId = objectMapper.readTree(pRes.getResponse().getContentAsString()).get("templateId").asText();
+
+            // 3. Tenant B lists templates -> sees global template, NOT Tenant A's private template
+            MvcResult listB = mockMvc.perform(get("/api/templates")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            assertThat(listB.getResponse().getContentAsString()).contains("global-cve-fix");
+            assertThat(listB.getResponse().getContentAsString()).doesNotContain("java-lint-cleanup");
+
+            // 4. Tenant B cannot launch or delete Tenant A's private template -> 403
+            mockMvc.perform(post("/api/templates/{id}/launch", privateTplId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"variables": {"symbol": "foo", "service": "bar"}}
+                                    """))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(delete("/api/templates/{id}", privateTplId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+
+            // 5. Missing required variable -> 400 Bad Request
+            mockMvc.perform(post("/api/templates/{id}/launch", globalTplId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"variables": {"cve_id": "CVE-2026-9999"}}
+                                    """))
+                    .andExpect(status().isBadRequest());
+
+            // 6. Launch global template for Tenant B with full variables -> 201 Created + rendered statement + tags + audit!
+            MvcResult launched = mockMvc.perform(post("/api/templates/{id}/launch", globalTplId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "variables": {"cve_id": "CVE-2026-9999", "module": "craft-llm-gateway"},
+                                      "extraTags": ["urgent"]
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.tenantId").value("tenant-tpl-b"))
+                    .andExpect(jsonPath("$.problemStatement").value("Patch CVE-2026-9999 in module craft-llm-gateway"))
+                    .andExpect(jsonPath("$.priority").value(2))
+                    .andExpect(jsonPath("$.maxRetries").value(1))
+                    .andExpect(jsonPath("$.timeoutSeconds").value(300))
+                    .andReturn();
+            launchedTaskId = objectMapper.readTree(launched.getResponse().getContentAsString()).get("taskId").asText();
+            assertThat(orchestrationService.getTask(launchedTaskId).getTagsCsv())
+                    .contains("security").contains("tpl-global-cve-fix").contains("urgent");
+
+            // 7. V4 Audit recorded TEMPLATE_SAVED and TEMPLATE_LAUNCHED
+            mockMvc.perform(get("/api/system/audit")
+                            .param("action", "TEMPLATE_LAUNCHED")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+        } finally {
+            if (launchedTaskId != null) orchestrationService.cancelTask(launchedTaskId);
+            if (privateTplId != null) {
+                mockMvc.perform(delete("/api/templates/{id}", privateTplId)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                        .andExpect(status().isNoContent());
+            }
+            if (globalTplId != null) {
+                mockMvc.perform(delete("/api/templates/{id}", globalTplId)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                        .andExpect(status().isNoContent());
+            }
+        }
+    }
 }

@@ -13,6 +13,7 @@ import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantApiKeyService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
+import com.patchcraft.runtime.orchestrator.service.TenantQuotaAlertService;
 import com.patchcraft.runtime.orchestrator.service.TenantUsageSnapshot;
 import com.patchcraft.runtime.registry.McpRegistryEntity;
 import com.patchcraft.runtime.registry.McpRegistryService;
@@ -39,6 +40,7 @@ public class RegistryAndMetricsController {
     private final TelemetryMaintenanceService telemetryService;
     private final TenantApiKeyService apiKeyService;
     private final LlmUsageLedgerService llmUsageLedgerService;
+    private final TenantQuotaAlertService quotaAlertService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -51,7 +53,8 @@ public class RegistryAndMetricsController {
             TenantPolicyService tenantPolicyService,
             TelemetryMaintenanceService telemetryService,
             TenantApiKeyService apiKeyService,
-            LlmUsageLedgerService llmUsageLedgerService
+            LlmUsageLedgerService llmUsageLedgerService,
+            TenantQuotaAlertService quotaAlertService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -64,6 +67,7 @@ public class RegistryAndMetricsController {
         this.telemetryService = telemetryService;
         this.apiKeyService = apiKeyService;
         this.llmUsageLedgerService = llmUsageLedgerService;
+        this.quotaAlertService = quotaAlertService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -297,6 +301,25 @@ public class RegistryAndMetricsController {
     public TenantUsageSnapshot tenantUsage(@PathVariable String tenantId) {
         TenantContext.assertTenantAccess(tenantId);
         return orchestrationService.getTenantUsage(tenantId);
+    }
+
+    @GetMapping("/api/tenants/{tenantId}/quota-alerts")
+    public TenantQuotaAlertService.TenantQuotaAlertReport tenantQuotaAlerts(@PathVariable String tenantId) {
+        TenantContext.assertTenantAccess(tenantId);
+        return quotaAlertService.evaluateTenant(tenantId);
+    }
+
+    @GetMapping("/api/system/alerts")
+    public TenantQuotaAlertService.SystemOperationalAlertReport systemOperationalAlerts() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect global operational alerts");
+            }
+        });
+        return quotaAlertService.evaluateSystem(
+                drainStateManager.isDraining(),
+                gatewayService.getGatewayHealth().circuitBreakerState()
+        );
     }
 
     public record AdmissionCheckRequest(Long tokenBudget, String primaryModel, Boolean queueIfPoolFull) {}
