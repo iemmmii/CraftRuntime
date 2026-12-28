@@ -412,4 +412,10 @@ public class TaskController {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return telemetryService.exportTaskBundle(taskId);
     }
+
+    @GetMapping("/{taskId}/report")
+    public TelemetryMaintenanceService.TaskExecutionReport taskExecutionReport(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return telemetryService.buildTaskReport(taskId);
+    }
 }

@@ -36,6 +36,7 @@ public class TelemetryMaintenanceService {
     private final ApprovalRequestRepository approvalRepo;
     private final WebhookOutboxRepository outboxRepo;
     private final AuditLogRepository auditRepo;
+    private final LlmUsageLedgerRepository llmLedgerRepo;
     private final ObjectMapper objectMapper;
     private Clock clock = Clock.systemUTC();
 
@@ -46,6 +47,7 @@ public class TelemetryMaintenanceService {
             ApprovalRequestRepository approvalRepo,
             WebhookOutboxRepository outboxRepo,
             AuditLogRepository auditRepo,
+            LlmUsageLedgerRepository llmLedgerRepo,
             ObjectMapper objectMapper
     ) {
         this.taskRepo = taskRepo;
@@ -54,6 +56,7 @@ public class TelemetryMaintenanceService {
         this.approvalRepo = approvalRepo;
         this.outboxRepo = outboxRepo;
         this.auditRepo = auditRepo;
+        this.llmLedgerRepo = llmLedgerRepo;
         this.objectMapper = objectMapper;
     }
 
@@ -81,6 +84,128 @@ public class TelemetryMaintenanceService {
             long eventsAffected,
             long checkpointsAffected
     ) {}
+
+    public record TaskExecutionReport(
+            String taskId,
+            String tenantId,
+            String status,
+            int priority,
+            List<String> tags,
+            String failureReason,
+            long durationMs,
+            Instant createdAt,
+            Instant updatedAt,
+            long tokenUsed,
+            long tokenBudget,
+            double tokenUtilizationPct,
+            double totalCostUsd,
+            int totalEvents,
+            Map<String, Long> eventCounts,
+            int checkpointCount,
+            int approvalCount,
+            int outboxDeliveryCount,
+            int outboxDeliveredCount,
+            int llmCallCount,
+            long llmPromptTokens,
+            long llmCachedTokens,
+            double llmCacheHitPct,
+            double llmCacheSavingsUsd,
+            long llmAvgLatencyMs,
+            int llmFallbackCount,
+            int retryCount,
+            int maxRetries,
+            String parentTaskId,
+            int childTaskCount
+    ) {}
+
+    @Transactional(readOnly = true)
+    public TaskExecutionReport buildTaskReport(String taskId) {
+        AgentTaskEntity task = taskRepo.findById(taskId)
+                .orElseThrow(() -> new java.util.NoSuchElementException("Task not found: " + taskId));
+        List<AgentEventEntity> events = eventRepo.findByTaskIdOrderBySeqIdAsc(taskId);
+        List<AgentCheckpointEntity> checkpoints = checkpointRepo.findByTaskIdOrderByCreatedAtAsc(taskId);
+        List<ApprovalRequestEntity> approvals = approvalRepo.findByTaskIdOrderByCreatedAtDesc(taskId);
+        List<WebhookOutboxEntity> outbox = outboxRepo.findByTaskIdOrderByCreatedAtAsc(taskId);
+        List<LlmUsageLedgerEntity> llmCalls = llmLedgerRepo.findByTaskIdOrderByCreatedAtAsc(taskId);
+        int childCount = taskRepo.findByParentTaskIdOrderByCreatedAtAsc(taskId).size();
+
+        Map<String, Long> evCounts = new LinkedHashMap<>();
+        for (AgentEventEntity e : events) {
+            String k = e.getEventType().name();
+            evCounts.put(k, evCounts.getOrDefault(k, 0L) + 1L);
+        }
+
+        int deliveredOutbox = (int) outbox.stream()
+                .filter(o -> o.getStatus() == WebhookOutboxStatus.DELIVERED)
+                .count();
+
+        long llmPrompt = 0L;
+        long llmCached = 0L;
+        double llmSavings = 0.0;
+        double llmLedgerCost = 0.0;
+        long llmLatencySum = 0L;
+        int llmFallbacks = 0;
+        for (LlmUsageLedgerEntity row : llmCalls) {
+            llmPrompt += Math.max(0L, row.getPromptTokens());
+            llmCached += Math.max(0L, row.getCachedTokens());
+            llmSavings += Math.max(0.0, row.getCacheSavingsUsd());
+            llmLedgerCost += Math.max(0.0, row.getCostUsd());
+            llmLatencySum += Math.max(0L, row.getLatencyMs());
+            if (row.isUsedFallback()) {
+                llmFallbacks++;
+            }
+        }
+        double cacheHitPct = llmPrompt > 0 ? Math.round(((double) llmCached / llmPrompt) * 10_000.0) / 100.0 : 0.0;
+        long avgLatency = llmCalls.isEmpty() ? 0L : Math.round((double) llmLatencySum / llmCalls.size());
+        double effectiveCost = Math.round(Math.max(task.getCostUsd(), llmLedgerCost) * 1_000_000.0) / 1_000_000.0;
+        double savingsRounded = Math.round(llmSavings * 1_000_000.0) / 1_000_000.0;
+
+        long durationMs = (task.getCreatedAt() != null && task.getUpdatedAt() != null)
+                ? Math.max(0L, Duration.between(task.getCreatedAt(), task.getUpdatedAt()).toMillis())
+                : 0L;
+        double tokUtilPct = task.getTokenBudget() > 0
+                ? Math.round(((double) task.getTokenUsed() / task.getTokenBudget()) * 10_000.0) / 100.0
+                : 0.0;
+        List<String> parsedTags = task.getTagsCsv() == null || task.getTagsCsv().isBlank()
+                ? List.of()
+                : java.util.Arrays.stream(task.getTagsCsv().split(","))
+                        .map(String::trim)
+                        .filter(s -> !s.isBlank())
+                        .toList();
+
+        return new TaskExecutionReport(
+                task.getTaskId(),
+                task.getTenantId(),
+                task.getStatus().name(),
+                task.getPriority(),
+                parsedTags,
+                task.getFailureReason(),
+                durationMs,
+                task.getCreatedAt(),
+                task.getUpdatedAt(),
+                task.getTokenUsed(),
+                task.getTokenBudget(),
+                tokUtilPct,
+                effectiveCost,
+                events.size(),
+                evCounts,
+                checkpoints.size(),
+                approvals.size(),
+                outbox.size(),
+                deliveredOutbox,
+                llmCalls.size(),
+                llmPrompt,
+                llmCached,
+                cacheHitPct,
+                savingsRounded,
+                avgLatency,
+                llmFallbacks,
+                task.getRetryCount(),
+                task.getMaxRetries(),
+                task.getParentTaskId(),
+                childCount
+        );
+    }
 
     @Transactional(readOnly = true)
     public TaskForensicBundle exportTaskBundle(String taskId) {

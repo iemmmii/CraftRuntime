@@ -103,8 +103,14 @@
       </div>
 
       <div class="card" style="margin-top:14px;">
-        <h3>Tenant Governance &amp; LLM Gateway Health</h3>
+        <h3>Tenant Governance, FinOps Alerts &amp; LLM Gateway</h3>
+        <div id="alertsBanner" style="font-size:12px; margin-bottom:6px;">Checking operational alerts...</div>
         <div id="tenantUsageBox" style="font-size:12px; color:var(--muted);">Loading tenant analytics...</div>
+      </div>
+
+      <div class="card" style="margin-top:14px;">
+        <h3>Saved Task Templates (V11)</h3>
+        <div id="templateList" style="font-size:12px; color:var(--muted);">No task templates saved.</div>
       </div>
 
       <div class="card" style="margin-top:14px;">
@@ -201,7 +207,7 @@
         ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}${tagVal ? '&tag=' + encodeURIComponent(tagVal) : ''}${sortPrio ? '&sortByPriority=true' : ''}`
         : '/api/tasks';
 
-      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth, llmFinOps, queueStatus] = await Promise.all([
+      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth, llmFinOps, queueStatus, sysAlerts, templates] = await Promise.all([
         fetch('/api/system/sandbox-pool').then(r => r.json()),
         fetch(taskUrl).then(r => r.json()),
         fetch('/api/approvals/pending').then(r => r.json()),
@@ -213,7 +219,9 @@
         fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/usage`).then(r => r.ok ? r.json() : null).catch(() => null),
         fetch('/api/system/gateway-health').then(r => r.ok ? r.json() : null).catch(() => null),
         fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/llm-usage`).then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('/api/system/queue').then(r => r.ok ? r.json() : null).catch(() => null)
+        fetch('/api/system/queue').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/system/alerts').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch(`/api/templates?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => [])
       ]);
       const drainDetail = healthResp?.components?.craftRuntime?.details?.draining;
       if (typeof drainDetail === 'boolean') {
@@ -238,6 +246,24 @@
         document.getElementById('queueBox').innerHTML =
           `<div>Queued PENDING: <strong>${Number(queueStatus.queuedCount || 0)}</strong> | Pool Active: <strong>${Number(queueStatus.poolActive || 0)}/${Number(queueStatus.poolMaxTotal || 0)}</strong></div>` +
           (queuedRows || '<div style="margin-top:4px;">Waiting queue is empty.</div>');
+      }
+
+      if (sysAlerts) {
+        const st = esc(sysAlerts.overallStatus || 'OK');
+        const pillCls = st === 'OK' ? 'COMPLETED' : (st === 'WARNING' || st === 'INFO' ? 'PENDING' : 'FAILED');
+        document.getElementById('alertsBanner').innerHTML =
+          `Cluster Alerts: <span class="pill ${pillCls}">${st}</span> ` +
+          `| Alerting Tenants: <strong>${Number(sysAlerts.tenantsWithAlerts || 0)}/${Number(sysAlerts.tenantsEvaluated || 0)}</strong> ` +
+          `| DLQ: <strong>${Number(sysAlerts.deadLetterWebhooks || 0)}</strong>`;
+      }
+
+      if (Array.isArray(templates)) {
+        document.getElementById('templateList').innerHTML = templates.map(tpl =>
+          `<div style="padding:6px 0; border-bottom:1px solid var(--border);">` +
+          `<strong>${esc(tpl.name)}</strong> ${tpl.globalShared ? '<span class="pill">GLOBAL</span>' : ''} ` +
+          `<button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="launchTemplate('${esc(tpl.templateId)}', '${esc((tpl.requiredVariables || []).join(','))}')">Launch</button>` +
+          `<div style="font-size:11px; color:var(--muted);">P${Number(tpl.defaultPriority || 5)} | vars: ${esc((tpl.requiredVariables || []).join(', ') || 'none')}</div></div>`
+        ).join('') || 'No task templates saved.';
       }
 
       if (tenantUsage || gwHealth || llmFinOps) {
@@ -276,7 +302,8 @@
           ` <span class="pill" style="background:${prio <= 2 ? 'var(--err)' : '#334155'};">P${prio}</span>${tagHtml}` +
           (active ? ` <button class="reject" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); cancelTask('${esc(t.taskId)}')">Cancel</button>` : '') +
           (retryable ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); retryTask('${esc(t.taskId)}')">Retry</button>` : '') +
-          ` <a class="nav-link" style="margin:0 0 0 6px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/bundle" target="_blank" onclick="event.stopPropagation();">Bundle</a>` +
+          ` <a class="nav-link" style="margin:0 0 0 6px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/report" target="_blank" onclick="event.stopPropagation();">Report</a>` +
+          ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/bundle" target="_blank" onclick="event.stopPropagation();">Bundle</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/lineage" target="_blank" onclick="event.stopPropagation();">Lineage</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/events/export" target="_blank" onclick="event.stopPropagation();">NDJSON</a>` +
           `</div>` +
@@ -377,6 +404,28 @@
     async function replayOutbox(outboxId) {
       await fetch(`/api/system/outbox/${outboxId}/replay`, { method: 'POST' });
       await refreshAll();
+    }
+
+    async function launchTemplate(templateId, varsCsv) {
+      const vars = {};
+      for (const k of String(varsCsv || '').split(',').map(s => s.trim()).filter(Boolean)) {
+        const val = prompt(`Value for template variable {{${k}}}:`, '');
+        if (val === null) return;
+        vars[k] = val;
+      }
+      const activeTenant = (document.getElementById('tenantId')?.value || 'demo-tenant').trim() || 'demo-tenant';
+      const resp = await fetch(`/api/templates/${encodeURIComponent(templateId)}/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenantId: activeTenant, variables: vars })
+      });
+      if (resp.ok) {
+        const task = await resp.json();
+        await refreshAll();
+        if (task.taskId) selectTask(task.taskId);
+      } else {
+        alert('Template launch failed: ' + await resp.text());
+      }
     }
 
     async function batchCancelByTag() {
