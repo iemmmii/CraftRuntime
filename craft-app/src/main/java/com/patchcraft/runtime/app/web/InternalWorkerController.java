@@ -120,8 +120,12 @@ public class InternalWorkerController {
      * are not misclassified as silent OOM crashes by the Stuck-Task Watchdog.
      */
     @PostMapping(value = "/tasks/{taskId}/heartbeat", produces = MediaType.APPLICATION_JSON_VALUE)
-    public Map<String, Object> recordWorkerHeartbeat(@PathVariable String taskId) {
-        orchestrationService.recordHeartbeat(taskId);
+    public Map<String, Object> recordWorkerHeartbeat(
+            @PathVariable String taskId,
+            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch,
+            @RequestHeader(value = WORKER_ID_HEADER, required = false) String workerId
+    ) {
+        orchestrationService.recordHeartbeat(taskId, executionEpoch, workerId);
         AgentTaskEntity task = orchestrationService.getTask(taskId);
         return Map.of(
                 "task_id", task.getTaskId(),

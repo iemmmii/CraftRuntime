@@ -1,6 +1,8 @@
 package com.patchcraft.runtime.orchestrator.entity;
 
+import com.patchcraft.runtime.common.contract.RepairVerdict;
 import com.patchcraft.runtime.common.contract.TaskStatus;
+import com.patchcraft.runtime.common.contract.VerificationConfig;
 import jakarta.persistence.*;
 
 import java.time.Instant;
@@ -95,6 +97,25 @@ public class AgentTaskEntity {
     @Column(name = "active_worker_id", length = 64)
     private String activeWorkerId;
 
+    @Column(name = "base_commit", length = 64)
+    private String baseCommit;
+
+    @Column(name = "verification_mode", nullable = false, length = 32)
+    private String verificationMode = VerificationConfig.MODE_OPTIONAL;
+
+    @Column(name = "verify_command", length = 512)
+    private String verifyCommand;
+
+    @Column(name = "regression_command", length = 512)
+    private String regressionCommand;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "repair_verdict", length = 32)
+    private RepairVerdict repairVerdict;
+
+    @Column(name = "verdict_reason", length = 512)
+    private String verdictReason;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -167,6 +188,18 @@ public class AgentTaskEntity {
     public void setExecutionEpoch(long executionEpoch) { this.executionEpoch = executionEpoch; }
     public String getActiveWorkerId() { return activeWorkerId; }
     public void setActiveWorkerId(String activeWorkerId) { this.activeWorkerId = activeWorkerId; }
+    public String getBaseCommit() { return baseCommit; }
+    public void setBaseCommit(String baseCommit) { this.baseCommit = baseCommit; }
+    public String getVerificationMode() { return verificationMode; }
+    public void setVerificationMode(String verificationMode) { this.verificationMode = verificationMode; }
+    public String getVerifyCommand() { return verifyCommand; }
+    public void setVerifyCommand(String verifyCommand) { this.verifyCommand = verifyCommand; }
+    public String getRegressionCommand() { return regressionCommand; }
+    public void setRegressionCommand(String regressionCommand) { this.regressionCommand = regressionCommand; }
+    public RepairVerdict getRepairVerdict() { return repairVerdict; }
+    public void setRepairVerdict(RepairVerdict repairVerdict) { this.repairVerdict = repairVerdict; }
+    public String getVerdictReason() { return verdictReason; }
+    public void setVerdictReason(String verdictReason) { this.verdictReason = verdictReason; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

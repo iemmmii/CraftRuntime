@@ -14,6 +14,8 @@ import com.patchcraft.runtime.common.exception.RateLimitExceededException;
 import com.patchcraft.runtime.common.exception.StaleExecutionEpochException;
 import com.patchcraft.runtime.common.exception.TenantSuspendedException;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
+import com.patchcraft.runtime.orchestrator.domain.ExecutionOwnershipPolicy;
+import com.patchcraft.runtime.orchestrator.domain.RepairVerdictEvaluator;
 import com.patchcraft.runtime.orchestrator.lock.DistributedLeaseLock;
 import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
@@ -25,6 +27,7 @@ import com.patchcraft.runtime.orchestrator.repository.AgentCheckpointRepository;
 import com.patchcraft.runtime.orchestrator.repository.AgentEventRepository;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.repository.ApprovalRequestRepository;
+import com.patchcraft.runtime.orchestrator.repository.TaskArtifactRepository;
 import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import com.patchcraft.runtime.orchestrator.sse.SseEventBroadcaster;
 import com.patchcraft.runtime.orchestrator.state.TaskStateMachine;
@@ -41,6 +44,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -76,6 +81,7 @@ public class TaskOrchestrationService {
     private final AgentCheckpointRepository checkpointRepo;
     private final ApprovalRequestRepository approvalRepo;
     private final WebhookOutboxRepository outboxRepo;
+    private final TaskArtifactRepository artifactRepo;
     private final WarmSandboxPool sandboxPool;
     private final CommandDispatcher commandDispatcher;
     private final SseEventBroadcaster sseBroadcaster;
@@ -99,6 +105,7 @@ public class TaskOrchestrationService {
             AgentCheckpointRepository checkpointRepo,
             ApprovalRequestRepository approvalRepo,
             WebhookOutboxRepository outboxRepo,
+            TaskArtifactRepository artifactRepo,
             WarmSandboxPool sandboxPool,
             CommandDispatcher commandDispatcher,
             SseEventBroadcaster sseBroadcaster,
@@ -119,6 +126,7 @@ public class TaskOrchestrationService {
         this.checkpointRepo = checkpointRepo;
         this.approvalRepo = approvalRepo;
         this.outboxRepo = outboxRepo;
+        this.artifactRepo = artifactRepo;
         this.sandboxPool = sandboxPool;
         this.commandDispatcher = commandDispatcher;
         this.sseBroadcaster = sseBroadcaster;
@@ -254,6 +262,33 @@ public class TaskOrchestrationService {
             Integer maxRetries,
             Integer timeoutSeconds
     ) {
+        return submitTask(
+                tenantId, repoUrl, problemStatement, tokenBudget, llmProxyBaseUrl,
+                primaryModel, policy, callbackUrl, idempotencyKey, priority, tags,
+                queueIfPoolFull, maxRetries, timeoutSeconds, null, null, null, null
+        );
+    }
+
+    public AgentTaskEntity submitTask(
+            String tenantId,
+            String repoUrl,
+            String problemStatement,
+            Long tokenBudget,
+            String llmProxyBaseUrl,
+            String primaryModel,
+            PolicyConfig policy,
+            String callbackUrl,
+            String idempotencyKey,
+            Integer priority,
+            List<String> tags,
+            boolean queueIfPoolFull,
+            Integer maxRetries,
+            Integer timeoutSeconds,
+            String baseCommit,
+            String verificationMode,
+            String verifyCommand,
+            String regressionCommand
+    ) {
         String cleanCallback = (callbackUrl != null && !callbackUrl.isBlank()) ? callbackUrl.trim() : null;
         if (cleanCallback != null) {
             webhookOutboxService.validateCallbackUrl(cleanCallback);
@@ -272,6 +307,10 @@ public class TaskOrchestrationService {
             throw new IllegalArgumentException("timeoutSeconds must be between 60 and 7200");
         }
         String normalizedTagsCsv = normalizeTagsCsv(tags);
+        String cleanBaseCommit = (baseCommit != null && !baseCommit.isBlank()) ? baseCommit.trim() : null;
+        String normVerMode = VerificationConfig.normalizeMode(verificationMode);
+        String cleanVerifyCmd = (verifyCommand != null && !verifyCommand.isBlank()) ? verifyCommand.trim() : null;
+        String cleanRegrCmd = (regressionCommand != null && !regressionCommand.isBlank()) ? regressionCommand.trim() : null;
 
         String cleanIdem = (idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null;
         if (cleanIdem != null) {
@@ -310,6 +349,10 @@ public class TaskOrchestrationService {
                 t.setLlmBaseUrl(resolvedProxyBaseUrl);
                 t.setPolicyJson(serializedPolicyJson);
                 t.setExecutionEpoch(0L);
+                t.setBaseCommit(cleanBaseCommit);
+                t.setVerificationMode(normVerMode);
+                t.setVerifyCommand(cleanVerifyCmd);
+                t.setRegressionCommand(cleanRegrCmd);
                 return taskRepo.saveAndFlush(t);
             });
         } catch (DataIntegrityViolationException dupEx) {
@@ -401,25 +444,7 @@ public class TaskOrchestrationService {
      * `executionEpoch >= task.executionEpoch` and (if supplied) matching `workerId`.
      */
     public static void enforceExecutionOwnership(AgentTaskEntity task, Long suppliedEpoch, String suppliedWorkerId) {
-        long currentEpoch = task.getExecutionEpoch();
-        String activeWorker = task.getActiveWorkerId();
-        boolean claimedByWorker = activeWorker != null && !activeWorker.isBlank();
-        if (claimedByWorker) {
-            if (suppliedEpoch == null) {
-                throw new StaleExecutionEpochException(task.getTaskId(), -1L, currentEpoch);
-            }
-            if (suppliedEpoch < currentEpoch) {
-                throw new StaleExecutionEpochException(task.getTaskId(), suppliedEpoch, currentEpoch);
-            }
-            if (suppliedEpoch == currentEpoch
-                    && suppliedWorkerId != null
-                    && !suppliedWorkerId.isBlank()
-                    && !activeWorker.equals(suppliedWorkerId.trim())) {
-                throw new StaleExecutionEpochException(task.getTaskId(), suppliedEpoch, currentEpoch);
-            }
-        } else if (suppliedEpoch != null && suppliedEpoch < currentEpoch) {
-            throw new StaleExecutionEpochException(task.getTaskId(), suppliedEpoch, currentEpoch);
-        }
+        ExecutionOwnershipPolicy.enforce(task, suppliedEpoch, suppliedWorkerId, false);
     }
 
     public AgentEventEntity ingestEvent(AgentEvent event) {
@@ -543,26 +568,55 @@ public class TaskOrchestrationService {
                 if (task.getStatus() == TaskStatus.CANCELLED) {
                     break;
                 }
+                if (task.getBaseCommit() == null && payload.get("base_commit") != null) {
+                    String bc = payload.get("base_commit").toString().trim();
+                    if (!bc.isBlank()) {
+                        task.setBaseCommit(bc.length() > 64 ? bc.substring(0, 64) : bc);
+                    }
+                }
+                RepairVerdictEvaluator.VerdictDecision decision = RepairVerdictEvaluator.evaluate(
+                        task.getVerificationMode(),
+                        artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "PATCH"),
+                        artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "VERIFICATION_REPORT"),
+                        EventType.TASK_FINISHED,
+                        payload
+                );
+                task.setRepairVerdict(decision.verdict());
+                task.setVerdictReason(truncate(decision.reason(), 500));
                 transition(task, TaskStatus.COMPLETED);
                 requiresEntitySave = true;
                 releaseTaskSandbox(task, true);
-                webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FINISHED.name(), payload);
+                Map<String, Object> outboxPayload = new java.util.LinkedHashMap<>(payload);
+                outboxPayload.put("repair_verdict", decision.verdict().name());
+                outboxPayload.put("verdict_reason", task.getVerdictReason());
+                webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FINISHED.name(), outboxPayload);
             }
             case TASK_FAILED -> {
                 applyMetricsFromPayload(task, payload);
                 if (!task.getStatus().isTerminal()) {
+                    RepairVerdictEvaluator.VerdictDecision decision = RepairVerdictEvaluator.evaluate(
+                            task.getVerificationMode(),
+                            artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "PATCH"),
+                            artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "VERIFICATION_REPORT"),
+                            EventType.TASK_FAILED,
+                            payload
+                    );
+                    task.setRepairVerdict(decision.verdict());
+                    task.setVerdictReason(truncate(decision.reason(), 500));
                     transition(task, TaskStatus.FAILED);
                     Object reasonObj = payload.get("reason");
                     if (reasonObj == null) {
                         reasonObj = payload.get("exit_status");
                     }
                     if (reasonObj != null) {
-                        String rStr = reasonObj.toString();
-                        task.setFailureReason(rStr.length() > 500 ? rStr.substring(0, 500) : rStr);
+                        task.setFailureReason(truncate(reasonObj.toString(), 500));
                     }
                     requiresEntitySave = true;
                     releaseTaskSandbox(task, false);
-                    webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FAILED.name(), payload);
+                    Map<String, Object> outboxPayload = new java.util.LinkedHashMap<>(payload);
+                    outboxPayload.put("repair_verdict", decision.verdict().name());
+                    outboxPayload.put("verdict_reason", task.getVerdictReason());
+                    webhookOutboxService.enqueueWithinTransaction(task, EventType.TASK_FAILED.name(), outboxPayload);
                 }
             }
             default -> {
@@ -1127,9 +1181,19 @@ public class TaskOrchestrationService {
 
     @Transactional
     public void recordHeartbeat(String taskId) {
-        if (taskId != null && !taskId.isBlank()) {
-            taskRepo.touchHeartbeat(taskId, clock.instant());
+        recordHeartbeat(taskId, null, null);
+    }
+
+    @Transactional
+    public void recordHeartbeat(String taskId, Long suppliedEpoch, String suppliedWorkerId) {
+        if (taskId == null || taskId.isBlank()) {
+            return;
         }
+        AgentTaskEntity task = requireTask(taskId);
+        if (suppliedEpoch != null || (suppliedWorkerId != null && !suppliedWorkerId.isBlank())) {
+            ExecutionOwnershipPolicy.enforce(task, suppliedEpoch, suppliedWorkerId, true);
+        }
+        taskRepo.touchHeartbeat(taskId, clock.instant());
     }
 
     @Transactional
@@ -1683,6 +1747,16 @@ public class TaskOrchestrationService {
         return promoted;
     }
 
+    private VerificationConfig buildVerificationConfig(AgentTaskEntity task) {
+        String mode = VerificationConfig.normalizeMode(task.getVerificationMode());
+        if (VerificationConfig.MODE_OPTIONAL.equals(mode)
+                && (task.getVerifyCommand() == null || task.getVerifyCommand().isBlank())
+                && (task.getRegressionCommand() == null || task.getRegressionCommand().isBlank())) {
+            return null;
+        }
+        return new VerificationConfig(mode, task.getVerifyCommand(), task.getRegressionCommand());
+    }
+
     private TaskCommand buildStartCommand(AgentTaskEntity task, String containerId) {
         LlmConfig llmConfig = new LlmConfig(
                 task.getLlmBaseUrl() != null && !task.getLlmBaseUrl().isBlank() ? task.getLlmBaseUrl() : defaultProxyBaseUrl,
@@ -1694,6 +1768,8 @@ public class TaskOrchestrationService {
                 task.getTaskId(),
                 task.getTenantId(),
                 containerId,
+                task.getBaseCommit(),
+                buildVerificationConfig(task),
                 task.getProblemStatement(),
                 llmConfig,
                 new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
@@ -1717,6 +1793,8 @@ public class TaskOrchestrationService {
                 task.getTaskId(),
                 task.getTenantId(),
                 containerId,
+                task.getBaseCommit(),
+                buildVerificationConfig(task),
                 checkpointId,
                 decision,
                 llmConfig,
@@ -1856,10 +1934,33 @@ public class TaskOrchestrationService {
         task.setStatus(target);
     }
 
+    /**
+     * Transaction-safe, idempotent sandbox release (§3.1 & F19):
+     * Clears `task.containerId` so repeat terminal/cancel events never release a container later re-leased
+     * to another task, and defers the destructive Docker reset/remove strictly to `afterCommit()` when
+     * invoked inside an active DB transaction so a DB rollback never leaves an already-wiped workspace.
+     */
     private void releaseTaskSandbox(AgentTaskEntity task, boolean recycle) {
-        if (task.getContainerId() != null) {
-            sandboxPool.release(task.getContainerId(), recycle);
+        String cid = task.getContainerId();
+        if (cid == null || cid.isBlank()) {
+            return;
         }
+        task.setContainerId(null);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    sandboxPool.release(cid, recycle);
+                }
+            });
+        } else {
+            sandboxPool.release(cid, recycle);
+        }
+    }
+
+    private static String truncate(String s, int maxLen) {
+        if (s == null) return null;
+        return s.length() > maxLen ? s.substring(0, maxLen) : s;
     }
 
     @SuppressWarnings("unchecked")

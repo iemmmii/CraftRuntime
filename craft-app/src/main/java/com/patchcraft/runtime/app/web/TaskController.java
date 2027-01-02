@@ -76,7 +76,11 @@ public class TaskController {
             List<String> tags,
             Boolean queueIfPoolFull,
             Integer maxRetries,
-            Integer timeoutSeconds
+            Integer timeoutSeconds,
+            String baseCommit,
+            String verificationMode,
+            String verifyCommand,
+            String regressionCommand
     ) {}
 
     public record ForkTaskRequest(
@@ -143,7 +147,11 @@ public class TaskController {
                 req.tags(),
                 Boolean.TRUE.equals(req.queueIfPoolFull()),
                 req.maxRetries(),
-                req.timeoutSeconds()
+                req.timeoutSeconds(),
+                req.baseCommit(),
+                req.verificationMode(),
+                req.verifyCommand(),
+                req.regressionCommand()
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         auditLogService.record(

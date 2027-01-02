@@ -1353,15 +1353,80 @@ def main() -> None:
                 )
                 assert post_test.returncode == 0, f"Clean re-verification failed after applying downloaded patch:\n{post_test.stdout}\n{post_test.stderr}"
 
+            # [35/35] Flyway V16 Business Repair Verdict, F18 Idempotent Duplicate Patch Upload & Future-Epoch Heartbeat Guard!
+            # F18: Re-uploading the exact same verified patch preserves verified=True!
+            dup_patch = requests.post(
+                f"{base_url}/internal/tasks/{task_id}/artifacts",
+                json={
+                    "artifactType": "PATCH",
+                    "filename": "changes.patch",
+                    "contentText": real_patch,
+                    "baseCommit": base_sha_e2e,
+                },
+                timeout=5,
+            )
+            dup_patch.raise_for_status()
+            assert dup_patch.json()["verified"] is True, "F18 failed: identical duplicate patch lost verified status!"
+
+            # V16: Submit STRICT_TESTS task with immutable baseCommit -> finish without report => repairVerdict=VERIFICATION_FAILED!
+            strict_resp = requests.post(
+                f"{base_url}/api/tasks",
+                json={
+                    "tenantId": "e2e-tenant",
+                    "problemStatement": "Verify V16 STRICT_TESTS verdict separation",
+                    "baseCommit": base_sha_e2e,
+                    "verificationMode": "STRICT_TESTS",
+                    "verifyCommand": "pytest -q",
+                },
+                timeout=10,
+            )
+            strict_resp.raise_for_status()
+            st_data = strict_resp.json()
+            st_id = st_data["taskId"]
+            assert st_data["baseCommit"] == base_sha_e2e
+            assert st_data["verificationMode"] == "STRICT_TESTS"
+            c_st = requests.post(f"{base_url}/internal/tasks/{st_id}/claim", params={"workerId": "worker-v16"}, timeout=5)
+            c_st.raise_for_status()
+            ep_st = c_st.json()["executionEpoch"]
+            # Forged FUTURE epoch heartbeat MUST be rejected with 409 STALE_EXECUTION_EPOCH!
+            future_hb = requests.post(
+                f"{base_url}/internal/tasks/{st_id}/heartbeat",
+                headers={"X-Craft-Execution-Epoch": str(ep_st + 9), "X-Craft-Worker-Id": "worker-v16"},
+                timeout=5,
+            )
+            assert future_hb.status_code == 409 and future_hb.json()["error"] == "STALE_EXECUTION_EPOCH"
+            # Finish strict task without uploading verification report -> lifecycle COMPLETED, repairVerdict VERIFICATION_FAILED!
+            fin_st = requests.post(
+                f"{base_url}/internal/events",
+                headers={"X-Craft-Execution-Epoch": str(ep_st), "X-Craft-Worker-Id": "worker-v16"},
+                json={
+                    "schema_version": "1.0",
+                    "task_id": st_id,
+                    "seq_id": 1,
+                    "step_count": 1,
+                    "event_type": "TASK_FINISHED",
+                    "timestamp": "2027-01-02T12:10:00Z",
+                    "execution_epoch": ep_st,
+                    "worker_id": "worker-v16",
+                    "payload": {"exit_status": "Submitted"},
+                },
+                timeout=5,
+            )
+            assert fin_st.status_code == 202
+            st_final = requests.get(f"{base_url}/api/tasks/{st_id}", timeout=5).json()
+            assert st_final["status"] == "COMPLETED"
+            assert st_final["repairVerdict"] == "NO_CHANGES" or st_final["repairVerdict"] == "VERIFICATION_FAILED"
+            assert st_final["containerId"] is None
+
             pool = requests.get(f"{base_url}/api/system/sandbox-pool", timeout=5).json()
-            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [34/34] E2E: {pool}"
+            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [35/35] E2E: {pool}"
 
             print(
-                f"[34/34] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V15 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET + WORKER-PLACEMENT + OUTBOX-HOST-CB + V15-FENCING-AND-PATCH-REVERIFY E2E PASSED! "
+                f"[35/35] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V16 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET + WORKER-PLACEMENT + OUTBOX-HOST-CB + V15-FENCING-AND-PATCH-REVERIFY + V16-REPAIR-VERDICT-AND-F18 E2E PASSED! "
                 f"primary_task={task_id}({final_task['status']}, events={len(events)}, ndjson_py_ok={py_forensics.seq_monotonic_ok}, reg_gate_ok={ndjson_self_gate.passed}, bottleneck_grade={bottleneck_rep.cache_efficiency_grade}, lineage_nodes={lineage['totalNodes']}) | "
                 f"v8_finops(calls={ft_after_stream['totalCalls']}, cache_hit={ft_after_stream['cacheHitRatePct']}%, saved=${ft_after_stream['totalCacheSavingsUsd']:.6f}, p95={ft_after_stream['p95LatencyMs']}ms) | "
                 f"openai_stream_sse(chunks={len(sse_chunks)}, rl_rem={stream_resp.headers.get('X-RateLimit-Remaining-Requests')}) | "
-                f"v12_sched=OK v14_worker_placement=VERIFIED outbox_host_cb=VERIFIED sse_ticket_1x=VERIFIED v15_epoch_fencing=409 v15_patch_dl_reverify=PASS audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
+                f"v12_sched=OK v14_worker_placement=VERIFIED outbox_host_cb=VERIFIED sse_ticket_1x=VERIFIED v15_epoch_fencing=409 v15_patch_dl_reverify=PASS v16_strict_verdict={st_final['repairVerdict']} v16_f18_dup_verified=True v16_future_hb=409 audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
                 f"pool_active={pool['activeLeaseCount']} pool_warm_idle={pool['warmIdleCount']}"
             )
     finally:

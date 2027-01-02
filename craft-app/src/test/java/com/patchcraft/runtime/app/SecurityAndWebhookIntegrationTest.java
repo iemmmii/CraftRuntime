@@ -73,6 +73,9 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired CommandDispatcher commandDispatcher;
     @Autowired TaskScheduleService taskScheduleService;
 
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
     @AfterEach
     void tearDown() {
         tenantAuthFilter.setSecurityEnabled(false);
@@ -2806,6 +2809,8 @@ class SecurityAndWebhookIntegrationTest {
             brokenSrv.start();
 
             java.util.List<Long> createdIds = new java.util.ArrayList<>();
+            outboxRepository.deleteAll();
+            outboxService.resetHostCircuit(null);
             try {
                 int brokenPort = brokenSrv.getAddress().getPort();
                 int healthyPort = healthySrv.getAddress().getPort();
@@ -3216,6 +3221,117 @@ class SecurityAndWebhookIntegrationTest {
                     .andReturn();
             assertThat(dl.getResponse().getHeader("X-Craft-Artifact-Sha256")).isEqualTo(expectedShaV2);
             assertThat(dl.getResponse().getContentAsString()).isEqualTo(patchTextV2);
+
+            // V16 check: Task ended with VERIFIED repairVerdict & non-blank verdictReason, and containerId cleared!
+            AgentTaskEntity completedTask = orchestrationService.getTask(immTaskId);
+            assertThat(completedTask.getRepairVerdict()).isEqualTo(com.patchcraft.runtime.common.contract.RepairVerdict.VERIFIED);
+            assertThat(completedTask.getVerdictReason()).isNotBlank();
+            assertThat(completedTask.getContainerId()).isNull();
+
+            // F18: Idempotent duplicate upload of exact same verified patch preserves verified=true!
+            mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-B")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of(
+                                    "artifactType", "PATCH",
+                                    "filename", "changes.patch",
+                                    "contentText", patchTextV2,
+                                    "baseCommit", "abc1234"
+                            ))))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.verified").value(true));
+
+            // §3.1 strict ownership: forged FUTURE epoch (epochB + 5) & missing workerId rejected with 409!
+            mockMvc.perform(post("/internal/tasks/{id}/heartbeat", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB + 5))
+                            .header("X-Craft-Worker-Id", "worker-B"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("STALE_EXECUTION_EPOCH"));
+
+            // P0-1 + V16: STRICT_TESTS task without verification report MUST finish with repairVerdict=VERIFICATION_FAILED!
+            MvcResult strictRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-v15-owner",
+                                      "problemStatement": "Strict test policy task",
+                                      "baseCommit": "deadbeef1234",
+                                      "verificationMode": "STRICT_TESTS",
+                                      "verifyCommand": "pytest -q tests/test_core.py"
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.baseCommit").value("deadbeef1234"))
+                    .andExpect(jsonPath("$.verificationMode").value("STRICT_TESTS"))
+                    .andReturn();
+            String strictId = objectMapper.readTree(strictRes.getResponse().getContentAsString()).get("taskId").asText();
+            try {
+                // Finish without uploading verification report -> lifecycle COMPLETED, business verdict VERIFICATION_FAILED!
+                mockMvc.perform(post("/internal/tasks/{id}/artifacts", strictId)
+                                .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(objectMapper.writeValueAsString(Map.of(
+                                        "artifactType", "PATCH",
+                                        "contentText", patchTextV2,
+                                        "baseCommit", "deadbeef1234"
+                                ))))
+                        .andExpect(status().isCreated())
+                        .andExpect(jsonPath("$.verified").value(false));
+                mockMvc.perform(post("/internal/events")
+                                .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {
+                                          "schema_version": "1.0",
+                                          "task_id": "%s",
+                                          "seq_id": 1,
+                                          "timestamp": "2027-01-02T12:05:00Z",
+                                          "event_type": "TASK_FINISHED",
+                                          "step_count": 1,
+                                          "payload": {"exit_status": "Submitted"}
+                                        }
+                                        """.formatted(strictId)))
+                        .andExpect(status().isAccepted());
+                AgentTaskEntity strictAfter = orchestrationService.getTask(strictId);
+                assertThat(strictAfter.getRepairVerdict())
+                        .isEqualTo(com.patchcraft.runtime.common.contract.RepairVerdict.VERIFICATION_FAILED);
+                assertThat(strictAfter.getVerdictReason()).contains("STRICT_TESTS");
+            } finally {
+                orchestrationService.cancelTask(strictId);
+            }
+
+            // F19: Transaction rollback during terminal/cancel transition MUST NOT release or wipe sandbox!
+            AgentTaskEntity f19Task = orchestrationService.submitTask(
+                    "tenant-v15-owner",
+                    "https://github.com/example/f19",
+                    "Verify post-commit sandbox release safety",
+                    30000L, null, null, null, null, null
+            );
+            String f19Id = f19Task.getTaskId();
+            String f19Container = f19Task.getContainerId();
+            int activeBeforeRollback = sandboxPool.metrics().activeLeaseCount();
+            assertThat(f19Container).isNotBlank();
+            try {
+                org.springframework.transaction.support.TransactionTemplate txTmp =
+                        new org.springframework.transaction.support.TransactionTemplate(txManager);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> txTmp.executeWithoutResult(st -> {
+                    orchestrationService.cancelTask(f19Id);
+                    throw new RuntimeException("Simulated DB commit failure after cancelTask");
+                })).hasMessageContaining("Simulated DB commit failure");
+
+                // After rollback: sandbox MUST still be leased & task still RUNNING with container intact!
+                assertThat(sandboxPool.metrics().activeLeaseCount()).isEqualTo(activeBeforeRollback);
+                AgentTaskEntity afterRollback = orchestrationService.getTask(f19Id);
+                assertThat(afterRollback.getStatus()).isEqualTo(TaskStatus.RUNNING);
+                assertThat(afterRollback.getContainerId()).isEqualTo(f19Container);
+            } finally {
+                orchestrationService.cancelTask(f19Id);
+            }
+            assertThat(sandboxPool.metrics().activeLeaseCount()).isLessThan(activeBeforeRollback);
 
             // 4. P1 #4.1: Deterministic schedule slot idempotency prevents duplicate task on crash/replay
             MvcResult sRes = mockMvc.perform(post("/api/schedules")

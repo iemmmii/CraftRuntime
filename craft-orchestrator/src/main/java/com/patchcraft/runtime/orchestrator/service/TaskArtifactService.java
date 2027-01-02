@@ -2,6 +2,7 @@ package com.patchcraft.runtime.orchestrator.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.orchestrator.domain.ExecutionOwnershipPolicy;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskArtifactEntity;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
@@ -16,6 +17,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -100,7 +102,7 @@ public class TaskArtifactService {
         }
         AgentTaskEntity task = taskRepo.findById(taskId)
                 .orElseThrow(() -> new NoSuchElementException("Task not found: " + taskId));
-        TaskOrchestrationService.enforceExecutionOwnership(task, suppliedEpoch, suppliedWorkerId);
+        ExecutionOwnershipPolicy.enforce(task, suppliedEpoch, suppliedWorkerId, false);
 
         byte[] bytes = req.contentText().getBytes(StandardCharsets.UTF_8);
         String sha256 = computeSha256Hex(bytes);
@@ -110,38 +112,61 @@ public class TaskArtifactService {
         String contentType = (req.contentType() != null && !req.contentType().isBlank())
                 ? req.contentType().trim()
                 : defaultContentType(normType);
+        String normalizedBaseCommit = (req.baseCommit() != null && !req.baseCommit().isBlank())
+                ? req.baseCommit().trim()
+                : null;
 
         Optional<TaskArtifactEntity> existingOpt = artifactRepo.findByTaskIdAndArtifactType(taskId, normType);
         String previousSha = existingOpt.map(TaskArtifactEntity::getSha256Checksum).orElse(null);
+        String previousBase = existingOpt.map(TaskArtifactEntity::getBaseCommit).orElse(null);
 
         boolean effectiveVerified = Boolean.TRUE.equals(req.verified());
         if ("PATCH".equals(normType)) {
-            // P0 #2.4: Raw PATCH uploads never self-certify as verified; verification must be
-            // bound explicitly via VERIFICATION_REPORT matching this exact SHA-256 digest.
-            effectiveVerified = false;
-            if (previousSha != null && !previousSha.equals(sha256)) {
-                artifactRepo.findByTaskIdAndArtifactType(taskId, "VERIFICATION_REPORT").ifPresent(rep -> {
-                    rep.setVerified(false);
-                    artifactRepo.save(rep);
-                });
+            // F18: Identical duplicate upload (same sha256 & same baseCommit) is idempotent and preserves
+            // an already-bound verification status; any new/changed patch starts unverified and invalidates stale reports.
+            boolean identicalDuplicate = existingOpt.isPresent()
+                    && sha256.equals(previousSha)
+                    && Objects.equals(normalizedBaseCommit, previousBase);
+            if (identicalDuplicate) {
+                effectiveVerified = existingOpt.get().isVerified();
+            } else {
+                effectiveVerified = false;
+                if (existingOpt.isPresent()) {
+                    artifactRepo.findByTaskIdAndArtifactType(taskId, "VERIFICATION_REPORT").ifPresent(rep -> {
+                        rep.setVerified(false);
+                        artifactRepo.save(rep);
+                    });
+                }
             }
         } else if ("VERIFICATION_REPORT".equals(normType)) {
             Optional<TaskArtifactEntity> patchOpt = artifactRepo.findByTaskIdAndArtifactType(taskId, "PATCH");
             String boundSha = resolveBoundPatchSha(req);
+            Boolean bodyVerified = resolveBodyVerifiedFlag(req.contentText());
+            if (effectiveVerified && Boolean.FALSE.equals(bodyVerified)) {
+                throw new IllegalArgumentException(
+                        "Verification report content declares verified=false while request claimed verified=true");
+            }
             if (effectiveVerified) {
-                if (patchOpt.isEmpty()) {
+                if (patchOpt.isPresent()) {
+                    String storedPatchSha = patchOpt.get().getSha256Checksum();
+                    if (boundSha == null || !boundSha.equalsIgnoreCase(storedPatchSha)) {
+                        throw new IllegalArgumentException(
+                                "Verification report patch_sha256 mismatch: expected '" + storedPatchSha
+                                        + "', got '" + boundSha + "'");
+                    }
+                    String patchBase = patchOpt.get().getBaseCommit();
+                    if (patchBase != null && normalizedBaseCommit != null && !patchBase.equals(normalizedBaseCommit)) {
+                        throw new IllegalArgumentException(
+                                "Verification report base_commit mismatch: expected '" + patchBase
+                                        + "', got '" + normalizedBaseCommit + "'");
+                    }
+                    TaskArtifactEntity patchEntity = patchOpt.get();
+                    patchEntity.setVerified(true);
+                    artifactRepo.save(patchEntity);
+                } else if (!isAlreadyResolvedReport(req.contentText())) {
                     throw new IllegalArgumentException(
                             "Cannot mark verification report as verified before a PATCH artifact is uploaded for task " + taskId);
                 }
-                String storedPatchSha = patchOpt.get().getSha256Checksum();
-                if (boundSha == null || !boundSha.equalsIgnoreCase(storedPatchSha)) {
-                    throw new IllegalArgumentException(
-                            "Verification report patch_sha256 mismatch: expected '" + storedPatchSha
-                                    + "', got '" + boundSha + "'");
-                }
-                TaskArtifactEntity patchEntity = patchOpt.get();
-                patchEntity.setVerified(true);
-                artifactRepo.save(patchEntity);
             } else if (patchOpt.isPresent()) {
                 TaskArtifactEntity patchEntity = patchOpt.get();
                 patchEntity.setVerified(false);
@@ -164,11 +189,34 @@ public class TaskArtifactService {
         entity.setSha256Checksum(sha256);
         entity.setSizeBytes(bytes.length);
         entity.setVerified(effectiveVerified);
-        entity.setBaseCommit(req.baseCommit() != null && !req.baseCommit().isBlank() ? req.baseCommit().trim() : null);
+        entity.setBaseCommit(normalizedBaseCommit);
         entity.setCreatedAt(Instant.now());
 
         TaskArtifactEntity saved = artifactRepo.save(entity);
         return toMetadata(saved);
+    }
+
+    private static Boolean resolveBodyVerifiedFlag(String contentText) {
+        try {
+            JsonNode node = JSON_MAPPER.readTree(contentText);
+            if (node.has("verified") && node.get("verified").isBoolean()) {
+                return node.get("verified").asBoolean();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static boolean isAlreadyResolvedReport(String contentText) {
+        try {
+            JsonNode node = JSON_MAPPER.readTree(contentText);
+            if (node.has("already_resolved") && node.get("already_resolved").asBoolean(false)) {
+                return true;
+            }
+            String verdict = node.path("repair_verdict").asText("");
+            return "ALREADY_RESOLVED".equalsIgnoreCase(verdict);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static String resolveBoundPatchSha(UploadArtifactRequest req) {
