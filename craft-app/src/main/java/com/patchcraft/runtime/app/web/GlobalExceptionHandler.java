@@ -45,6 +45,17 @@ public class GlobalExceptionHandler {
         ));
     }
 
+    @ExceptionHandler(StaleExecutionEpochException.class)
+    public ResponseEntity<Map<String, Object>> handleStaleEpoch(StaleExecutionEpochException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "error", "STALE_EXECUTION_EPOCH",
+                "message", ex.getMessage(),
+                "task_id", ex.getTaskId(),
+                "supplied_epoch", ex.getSuppliedEpoch(),
+                "current_epoch", ex.getCurrentEpoch()
+        ));
+    }
+
     @ExceptionHandler(SandboxPoolExhaustedException.class)
     public ResponseEntity<Map<String, Object>> handlePoolExhausted(SandboxPoolExhaustedException ex) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(

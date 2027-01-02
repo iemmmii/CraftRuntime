@@ -10,3 +10,5 @@
 | **B. Event Sourcing Ingestion + 33% Duplicate Storm** | 16 | 600 (400+200 dup) | 0 | **1099.7** | 12.33 | 24.27 | 66.79 | Exact **400/400** persisted rows, **0** dup errors |
 | **C. LLM Gateway Proxy + Atomic Token Accounting** | 16 | 200 | 0 | **268.5** | 18.0 | 396.56 | 402.95 | Exact **100,000 / 100,000** tokens (**0%** lost updates) |
 | **D. Per-Task Token Budget Hard Guard (HTTP 402)** | 1 | 4 | 0 | — | — | — | — | Exact sequence `[200, 200, 402, 402]` |
+
+> **Environment Disclosure**: Numbers above measure `craft-app-0.1.0-SNAPSHOT.jar` against **embedded H2 (MySQL compatibility mode)** and a **localhost mock OpenAI upstream** to isolate pure Java control-plane concurrency, lock contention, and SQL atomicity overhead without internet RTT jitter. For real Docker Compose MySQL 8 + Redis 7 + Docker CLI verification, run `scripts/verify_real_infra_e2e.py`.

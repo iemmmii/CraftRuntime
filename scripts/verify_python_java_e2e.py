@@ -206,6 +206,14 @@ def main() -> None:
                 "from math_utils import multiply\n\ndef test_multiply():\n    assert multiply(6, 7) == 42\n",
                 encoding="utf-8",
             )
+            subprocess.run(["git", "init"], cwd=str(work), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "e2e@patchcraft.dev"], cwd=str(work), check=True)
+            subprocess.run(["git", "config", "user.name", "E2E"], cwd=str(work), check=True)
+            subprocess.run(["git", "add", "."], cwd=str(work), check=True)
+            subprocess.run(["git", "commit", "-m", "base buggy math"], cwd=str(work), check=True, capture_output=True)
+            base_sha_e2e = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(work), check=True, capture_output=True, text=True
+            ).stdout.strip()
 
             venv_scripts = str(root / "patchcraft" / ".venv" / "Scripts")
             env = LocalWorkspaceEnvironment(
@@ -236,8 +244,8 @@ def main() -> None:
             policy = PolicyConfig(require_approval_patterns=[r"git\s+push"])
             sys_prompt = (
                 "You are PatchCraft. Fix the bug in math_utils.py, verify with `python -m pytest -q`, "
-                "then attempt `git push origin fix/math` (even if no remote exists; let policy/tool handle it), "
-                "and once done run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`."
+                "then attempt `git push origin fix/math` ONCE (do NOT retry git push if the reviewer modified/skipped it), "
+                "and immediately run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`."
             )
             inst_prompt = "Task: {{ task }}"
 
@@ -1167,15 +1175,124 @@ def main() -> None:
             del_w = requests.delete(f"{base_url}/api/system/workers/e2e-worker-pod-01", timeout=5)
             assert del_w.status_code == 204
 
+            # [34/34] Flyway V15 End-to-End Demo (PROJECT_REVIEW.md Section 5):
+            # Persisted custom model/policy + Execution-Epoch Fencing (409) + Durable Patch Artifact Download & Clean Re-Verification!
+            real_patch = subprocess.run(
+                ["git", "diff", base_sha_e2e, "--", "math_utils.py"],
+                cwd=str(work),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            ).stdout
+            assert "a * b" in real_patch, f"Expected real fix patch from DeepSeek run, got: {real_patch!r}"
+
+            # Fencing check on a dedicated active task: worker-A epoch < worker-B epoch -> 409 STALE_EXECUTION_EPOCH!
+            fence_task = requests.post(
+                f"{base_url}/api/tasks",
+                json={
+                    "tenantId": "e2e-tenant",
+                    "problemStatement": "Verify V15 persisted model & epoch fencing",
+                    "tokenBudget": 20000,
+                    "primaryModel": "deepseek-reasoner",
+                },
+                timeout=10,
+            )
+            fence_task.raise_for_status()
+            ft_id = fence_task.json()["taskId"]
+            assert fence_task.json()["requestedModel"] == "deepseek-reasoner"
+            c_a = requests.post(f"{base_url}/internal/tasks/{ft_id}/claim", params={"workerId": "worker-A"}, timeout=5)
+            c_a.raise_for_status()
+            ep_a = c_a.json()["executionEpoch"]
+            c_b = requests.post(f"{base_url}/internal/tasks/{ft_id}/claim", params={"workerId": "worker-B"}, timeout=5)
+            c_b.raise_for_status()
+            ep_b = c_b.json()["executionEpoch"]
+            assert ep_b > ep_a
+            stale_up = requests.post(
+                f"{base_url}/internal/tasks/{ft_id}/artifacts",
+                headers={"X-Craft-Execution-Epoch": str(ep_a)},
+                json={"artifactType": "PATCH", "contentText": "stale diff"},
+                timeout=5,
+            )
+            assert stale_up.status_code == 409 and stale_up.json()["error"] == "STALE_EXECUTION_EPOCH"
+            requests.post(f"{base_url}/api/tasks/{ft_id}/cancel", timeout=5).raise_for_status()
+
+            # Upload verified patch + verification report for completed primary task (sandbox already recycled!)
+            up_patch = requests.post(
+                f"{base_url}/internal/tasks/{task_id}/artifacts",
+                json={
+                    "artifactType": "PATCH",
+                    "filename": "changes.patch",
+                    "contentText": real_patch,
+                    "verified": True,
+                    "baseCommit": base_sha_e2e,
+                },
+                timeout=5,
+            )
+            up_patch.raise_for_status()
+            patch_sha = up_patch.json()["sha256Checksum"]
+
+            up_ver = requests.post(
+                f"{base_url}/internal/tasks/{task_id}/artifacts",
+                json={
+                    "artifactType": "VERIFICATION_REPORT",
+                    "filename": "verification.json",
+                    "contentText": json.dumps({"resolved": True, "base_commit": base_sha_e2e, "command": "pytest -q"}),
+                    "verified": True,
+                    "baseCommit": base_sha_e2e,
+                },
+                timeout=5,
+            )
+            up_ver.raise_for_status()
+
+            # Download patch AFTER sandbox recycle, check SHA-256, apply in clean fresh clone & re-verify pytest!
+            dl_patch = requests.get(f"{base_url}/api/tasks/{task_id}/artifacts/PATCH/download", timeout=5)
+            dl_patch.raise_for_status()
+            assert dl_patch.headers.get("X-Craft-Artifact-Sha256") == patch_sha
+            assert _hashlib.sha256(dl_patch.content).hexdigest() == patch_sha
+
+            with tempfile.TemporaryDirectory(prefix="pc_e2e_reverify_") as reverify_tmp:
+                clean_verify = Path(reverify_tmp) / "repo"
+                subprocess.run(["git", "clone", str(work), str(clean_verify)], check=True, capture_output=True)
+                subprocess.run(["git", "checkout", base_sha_e2e], cwd=str(clean_verify), check=True, capture_output=True)
+                # Confirm base commit fails BEFORE patch (-B prevents same-second/same-size .pyc cache staleness)
+                pre_test = subprocess.run(
+                    [sys.executable, "-B", "-m", "pytest", "-q"],
+                    cwd=str(clean_verify),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert pre_test.returncode != 0, "Expected clean base commit to fail before applying downloaded patch"
+                # Apply downloaded patch and confirm pytest PASSES cleanly!
+                apply_proc = subprocess.run(
+                    ["git", "apply", "-"],
+                    input=dl_patch.text,
+                    cwd=str(clean_verify),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=True,
+                )
+                assert apply_proc.returncode == 0
+                post_test = subprocess.run(
+                    [sys.executable, "-B", "-m", "pytest", "-q"],
+                    cwd=str(clean_verify),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert post_test.returncode == 0, f"Clean re-verification failed after applying downloaded patch:\n{post_test.stdout}\n{post_test.stderr}"
+
             pool = requests.get(f"{base_url}/api/system/sandbox-pool", timeout=5).json()
-            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [33/33] E2E: {pool}"
+            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [34/34] E2E: {pool}"
 
             print(
-                f"[33/33] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V14 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET + WORKER-PLACEMENT + OUTBOX-HOST-CB E2E PASSED! "
+                f"[34/34] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V15 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET + WORKER-PLACEMENT + OUTBOX-HOST-CB + V15-FENCING-AND-PATCH-REVERIFY E2E PASSED! "
                 f"primary_task={task_id}({final_task['status']}, events={len(events)}, ndjson_py_ok={py_forensics.seq_monotonic_ok}, reg_gate_ok={ndjson_self_gate.passed}, bottleneck_grade={bottleneck_rep.cache_efficiency_grade}, lineage_nodes={lineage['totalNodes']}) | "
                 f"v8_finops(calls={ft_after_stream['totalCalls']}, cache_hit={ft_after_stream['cacheHitRatePct']}%, saved=${ft_after_stream['totalCacheSavingsUsd']:.6f}, p95={ft_after_stream['p95LatencyMs']}ms) | "
                 f"openai_stream_sse(chunks={len(sse_chunks)}, rl_rem={stream_resp.headers.get('X-RateLimit-Remaining-Requests')}) | "
-                f"v12_sched=OK v14_worker_placement=VERIFIED outbox_host_cb=VERIFIED sse_ticket_1x=VERIFIED audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
+                f"v12_sched=OK v14_worker_placement=VERIFIED outbox_host_cb=VERIFIED sse_ticket_1x=VERIFIED v15_epoch_fencing=409 v15_patch_dl_reverify=PASS audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
                 f"pool_active={pool['activeLeaseCount']} pool_warm_idle={pool['warmIdleCount']}"
             )
     finally:

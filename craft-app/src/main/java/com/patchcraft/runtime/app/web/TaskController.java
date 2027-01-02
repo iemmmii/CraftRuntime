@@ -14,6 +14,7 @@ import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
+import com.patchcraft.runtime.orchestrator.service.TaskArtifactService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TaskTemplateService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
@@ -39,6 +40,7 @@ public class TaskController {
     private final TelemetryMaintenanceService telemetryService;
     private final TaskTemplateService templateService;
     private final SseTicketService sseTicketService;
+    private final TaskArtifactService artifactService;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
@@ -48,7 +50,8 @@ public class TaskController {
             DrainStateManager drainStateManager,
             TelemetryMaintenanceService telemetryService,
             TaskTemplateService templateService,
-            SseTicketService sseTicketService
+            SseTicketService sseTicketService,
+            TaskArtifactService artifactService
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
@@ -58,6 +61,7 @@ public class TaskController {
         this.telemetryService = telemetryService;
         this.templateService = templateService;
         this.sseTicketService = sseTicketService;
+        this.artifactService = artifactService;
     }
 
     public record SubmitTaskRequest(
@@ -210,6 +214,28 @@ public class TaskController {
                 .contentType(MediaType.parseMediaType("application/x-ndjson"))
                 .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + safeFile + "\"")
                 .body(sb.toString());
+    }
+
+    @GetMapping("/{taskId}/artifacts")
+    public List<TaskArtifactService.ArtifactMetadata> listTaskArtifacts(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return artifactService.listArtifacts(taskId);
+    }
+
+    @GetMapping("/{taskId}/artifacts/{artifactType}/download")
+    public org.springframework.http.ResponseEntity<String> downloadTaskArtifact(
+            @PathVariable String taskId,
+            @PathVariable String artifactType
+    ) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        var art = artifactService.requireArtifact(taskId, artifactType);
+        String safeFile = art.getFilename().replaceAll("[^A-Za-z0-9._-]", "_");
+        return org.springframework.http.ResponseEntity.ok()
+                .header("X-Craft-Artifact-Sha256", art.getSha256Checksum())
+                .header("X-Craft-Artifact-Verified", String.valueOf(art.isVerified()))
+                .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + safeFile + "\"")
+                .contentType(MediaType.parseMediaType(art.getContentType()))
+                .body(art.getContentText());
     }
 
     @GetMapping("/{taskId}/lineage")

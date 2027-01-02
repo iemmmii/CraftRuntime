@@ -80,6 +80,21 @@ public class AgentTaskEntity {
     @Column(name = "failure_reason", length = 512)
     private String failureReason;
 
+    @Column(name = "requested_model", length = 128)
+    private String requestedModel;
+
+    @Column(name = "llm_base_url", length = 512)
+    private String llmBaseUrl;
+
+    @Column(name = "policy_json", columnDefinition = "TEXT")
+    private String policyJson;
+
+    @Column(name = "execution_epoch", nullable = false)
+    private long executionEpoch = 0L;
+
+    @Column(name = "active_worker_id", length = 64)
+    private String activeWorkerId;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -142,6 +157,16 @@ public class AgentTaskEntity {
     public void setTimeoutSeconds(int timeoutSeconds) { this.timeoutSeconds = timeoutSeconds; }
     public String getFailureReason() { return failureReason; }
     public void setFailureReason(String failureReason) { this.failureReason = failureReason; }
+    public String getRequestedModel() { return requestedModel; }
+    public void setRequestedModel(String requestedModel) { this.requestedModel = requestedModel; }
+    public String getLlmBaseUrl() { return llmBaseUrl; }
+    public void setLlmBaseUrl(String llmBaseUrl) { this.llmBaseUrl = llmBaseUrl; }
+    public String getPolicyJson() { return policyJson; }
+    public void setPolicyJson(String policyJson) { this.policyJson = policyJson; }
+    public long getExecutionEpoch() { return executionEpoch; }
+    public void setExecutionEpoch(long executionEpoch) { this.executionEpoch = executionEpoch; }
+    public String getActiveWorkerId() { return activeWorkerId; }
+    public void setActiveWorkerId(String activeWorkerId) { this.activeWorkerId = activeWorkerId; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

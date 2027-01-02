@@ -5,6 +5,7 @@ import com.patchcraft.runtime.common.contract.TaskStatus;
 import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
+import com.patchcraft.runtime.orchestrator.service.TaskArtifactService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.WorkerRegistryService;
 import jakarta.validation.Valid;
@@ -22,28 +23,58 @@ import java.util.Map;
 @RestController
 @RequestMapping("/internal")
 public class InternalWorkerController {
+    public static final String EXECUTION_EPOCH_HEADER = "X-Craft-Execution-Epoch";
+
     private final TaskOrchestrationService orchestrationService;
     private final WorkerRegistryService workerRegistryService;
+    private final TaskArtifactService artifactService;
 
     public InternalWorkerController(
             TaskOrchestrationService orchestrationService,
-            WorkerRegistryService workerRegistryService
+            WorkerRegistryService workerRegistryService,
+            TaskArtifactService artifactService
     ) {
         this.orchestrationService = orchestrationService;
         this.workerRegistryService = workerRegistryService;
+        this.artifactService = artifactService;
     }
 
     @PostMapping("/events")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public AgentEventEntity ingestEvent(@Valid @RequestBody AgentEvent event) {
-        return orchestrationService.ingestEvent(event);
+    public AgentEventEntity ingestEvent(
+            @Valid @RequestBody AgentEvent event,
+            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch
+    ) {
+        return orchestrationService.ingestEvent(event, executionEpoch);
+    }
+
+    @PostMapping(value = "/tasks/{taskId}/claim", produces = MediaType.APPLICATION_JSON_VALUE)
+    public TaskOrchestrationService.ExecutionLease claimTaskExecution(
+            @PathVariable String taskId,
+            @RequestParam String workerId
+    ) {
+        return orchestrationService.claimTaskExecution(taskId, workerId);
     }
 
     @PostMapping(value = "/tasks/{taskId}/checkpoints", consumes = MediaType.APPLICATION_JSON_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
-    public Map<String, Object> saveCheckpoint(@PathVariable String taskId, @RequestBody String rawJson) {
-        AgentCheckpointEntity saved = orchestrationService.saveCheckpointJson(taskId, rawJson);
+    public Map<String, Object> saveCheckpoint(
+            @PathVariable String taskId,
+            @RequestBody String rawJson,
+            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch
+    ) {
+        AgentCheckpointEntity saved = orchestrationService.saveCheckpointJson(taskId, rawJson, executionEpoch);
         return Map.of("checkpoint_id", saved.getCheckpointId(), "task_id", saved.getTaskId());
+    }
+
+    @PostMapping(value = "/tasks/{taskId}/artifacts", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @ResponseStatus(HttpStatus.CREATED)
+    public TaskArtifactService.ArtifactMetadata uploadTaskArtifact(
+            @PathVariable String taskId,
+            @RequestBody TaskArtifactService.UploadArtifactRequest req,
+            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch
+    ) {
+        return artifactService.saveArtifact(taskId, req, executionEpoch);
     }
 
     @GetMapping(value = "/tasks/{taskId}/checkpoints", produces = MediaType.APPLICATION_JSON_VALUE)

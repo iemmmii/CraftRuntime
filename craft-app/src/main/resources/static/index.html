@@ -406,6 +406,7 @@
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/bundle" target="_blank" onclick="event.stopPropagation();">Bundle</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/lineage" target="_blank" onclick="event.stopPropagation();">Lineage</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/events/export" target="_blank" onclick="event.stopPropagation();">NDJSON</a>` +
+          ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/artifacts/PATCH/download" target="_blank" onclick="event.stopPropagation();">Patch</a>` +
           `</div>` +
           `<div style="font-size:12px; color:var(--muted);">Tokens: ${t.tokenUsed.toLocaleString()} / ${t.tokenBudget.toLocaleString()} (${pct}%) | Sandbox: ${esc(t.containerId || '-')}${retryMeta}</div>` +
           failInfo +

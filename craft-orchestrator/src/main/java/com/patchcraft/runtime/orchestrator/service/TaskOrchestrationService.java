@@ -9,7 +9,9 @@ import org.springframework.beans.factory.annotation.Value;
 import com.patchcraft.runtime.common.contract.*;
 import com.patchcraft.runtime.common.exception.BudgetExceededException;
 import com.patchcraft.runtime.common.exception.CraftRuntimeException;
+import com.patchcraft.runtime.common.exception.IllegalStateTransitionException;
 import com.patchcraft.runtime.common.exception.RateLimitExceededException;
+import com.patchcraft.runtime.common.exception.StaleExecutionEpochException;
 import com.patchcraft.runtime.common.exception.TenantSuspendedException;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
 import com.patchcraft.runtime.orchestrator.lock.DistributedLeaseLock;
@@ -281,7 +283,9 @@ public class TaskOrchestrationService {
         }
 
         String taskId = "task_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        String resolvedPrimaryModel = primaryModel != null ? primaryModel : defaultPrimaryModel;
+        String resolvedPrimaryModel = (primaryModel != null && !primaryModel.isBlank()) ? primaryModel.trim() : defaultPrimaryModel;
+        String resolvedProxyBaseUrl = (llmProxyBaseUrl != null && !llmProxyBaseUrl.isBlank()) ? llmProxyBaseUrl.trim() : defaultProxyBaseUrl;
+        String serializedPolicyJson = toJson(policy != null ? policy : PolicyConfig.defaults());
         long[] effectiveBudgetHolder = new long[1];
         AgentTaskEntity claimed;
         try {
@@ -302,6 +306,10 @@ public class TaskOrchestrationService {
                 t.setMaxRetries(effectiveMaxRetries);
                 t.setRetryCount(0);
                 t.setTimeoutSeconds(effectiveTimeoutSeconds);
+                t.setRequestedModel(resolvedPrimaryModel);
+                t.setLlmBaseUrl(resolvedProxyBaseUrl);
+                t.setPolicyJson(serializedPolicyJson);
+                t.setExecutionEpoch(0L);
                 return taskRepo.saveAndFlush(t);
             });
         } catch (DataIntegrityViolationException dupEx) {
@@ -339,26 +347,13 @@ public class TaskOrchestrationService {
             AgentTaskEntity t = requireTask(taskId);
             transition(t, TaskStatus.ALLOCATING);
             t.setContainerId(lease.containerId());
+            t.setExecutionEpoch(t.getExecutionEpoch() + 1L);
             transition(t, TaskStatus.RUNNING);
             return taskRepo.saveAndFlush(t);
         });
 
-        long effectiveBudget = effectiveBudgetHolder[0] > 0 ? effectiveBudgetHolder[0] : 120_000L;
-        LlmConfig llmConfig = new LlmConfig(
-                llmProxyBaseUrl != null ? llmProxyBaseUrl : defaultProxyBaseUrl,
-                "internal-scoped-token",
-                resolvedPrimaryModel,
-                defaultFastModel
-        );
-        TaskCommand cmd = TaskCommand.start(
-                taskId,
-                tenantId,
-                lease.containerId(),
-                problemStatement,
-                llmConfig,
-                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, effectiveBudget), 3.0, 60),
-                policy != null ? policy : PolicyConfig.defaults()
-        );
+        AgentTaskEntity effectiveTask = runningTask != null ? runningTask : claimed;
+        TaskCommand cmd = buildStartCommand(effectiveTask, lease.containerId());
         try {
             commandDispatcher.dispatch(cmd);
         } catch (RuntimeException dispatchEx) {
@@ -366,21 +361,44 @@ public class TaskOrchestrationService {
             markTaskFailedOutOfTx(taskId);
             throw dispatchEx;
         }
-        return runningTask != null ? runningTask : claimed;
+        return effectiveTask;
+    }
+
+    public record ExecutionLease(String taskId, String workerId, long executionEpoch, String status) {}
+
+    /**
+     * Grants exclusive execution ownership to `workerId` by atomically advancing the task's
+     * monotonic fencing epoch (`execution_epoch + 1`). Any resurrected worker carrying an older
+     * epoch is fenced out with HTTP 409 STALE_EXECUTION_EPOCH on subsequent events/checkpoints/artifacts.
+     */
+    @Transactional
+    public ExecutionLease claimTaskExecution(String taskId, String workerId) {
+        if (workerId == null || workerId.isBlank()) {
+            throw new IllegalArgumentException("workerId is required to claim task execution");
+        }
+        AgentTaskEntity task = requireTask(taskId);
+        if (task.getStatus().isTerminal()) {
+            throw new IllegalStateTransitionException(taskId, task.getStatus(), TaskStatus.RUNNING);
+        }
+        long nextEpoch = task.getExecutionEpoch() + 1L;
+        task.setExecutionEpoch(nextEpoch);
+        task.setActiveWorkerId(workerId.trim().length() > 64 ? workerId.trim().substring(0, 64) : workerId.trim());
+        taskRepo.saveAndFlush(task);
+        return new ExecutionLease(task.getTaskId(), task.getActiveWorkerId(), nextEpoch, task.getStatus().name());
+    }
+
+    public AgentEventEntity ingestEvent(AgentEvent event) {
+        return ingestEvent(event, null);
     }
 
     /**
-     * Race-proof idempotent Event Sourcing ingestion:
-     * - Executes persistence inside PROPAGATION_REQUIRES_NEW so concurrent duplicate `(task_id, seq_id)`
-     *   DataIntegrityViolationException or @Version optimistic lock conflicts roll back cleanly and
-     *   recover without poisoning the transaction or routing benign duplicates to DLQ.
-     * - Broadcasts via SSE ONLY after the DB transaction has committed.
+     * Race-proof idempotent Event Sourcing ingestion with optional execution-epoch fencing.
      */
-    public AgentEventEntity ingestEvent(AgentEvent event) {
+    public AgentEventEntity ingestEvent(AgentEvent event, Long suppliedEpoch) {
         final int maxAttempts = 6;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                IngestOutcome outcome = requiresNewTx.execute(status -> persistEventInTx(event));
+                IngestOutcome outcome = requiresNewTx.execute(status -> persistEventInTx(event, suppliedEpoch));
                 if (outcome != null && outcome.newlyPersisted()) {
                     sseBroadcaster.broadcast(outcome.entity());
                     if (outcome.terminalStatus() != null) {
@@ -420,13 +438,16 @@ public class TaskOrchestrationService {
 
     private record IngestOutcome(AgentEventEntity entity, boolean newlyPersisted, TaskStatus terminalStatus) {}
 
-    private IngestOutcome persistEventInTx(AgentEvent event) {
+    private IngestOutcome persistEventInTx(AgentEvent event, Long suppliedEpoch) {
         Optional<AgentEventEntity> existing = eventRepo.findByTaskIdAndSeqId(event.taskId(), event.seqId());
         if (existing.isPresent()) {
             return new IngestOutcome(existing.get(), false, null);
         }
 
         AgentTaskEntity task = requireTask(event.taskId());
+        if (suppliedEpoch != null && suppliedEpoch < task.getExecutionEpoch()) {
+            throw new StaleExecutionEpochException(event.taskId(), suppliedEpoch, task.getExecutionEpoch());
+        }
 
         AgentEventEntity entity = new AgentEventEntity();
         entity.setTaskId(event.taskId());
@@ -521,7 +542,15 @@ public class TaskOrchestrationService {
 
     @Transactional
     public AgentCheckpointEntity saveCheckpointJson(String taskId, String rawCheckpointJson) {
-        requireTask(taskId);
+        return saveCheckpointJson(taskId, rawCheckpointJson, null);
+    }
+
+    @Transactional
+    public AgentCheckpointEntity saveCheckpointJson(String taskId, String rawCheckpointJson, Long suppliedEpoch) {
+        AgentTaskEntity task = requireTask(taskId);
+        if (suppliedEpoch != null && suppliedEpoch < task.getExecutionEpoch()) {
+            throw new StaleExecutionEpochException(taskId, suppliedEpoch, task.getExecutionEpoch());
+        }
         try {
             JsonNode root = objectMapper.readTree(rawCheckpointJson);
             String checkpointId = root.path("checkpoint_id").asText();
@@ -597,18 +626,10 @@ public class TaskOrchestrationService {
         approvalRepo.save(req);
 
         transition(task, TaskStatus.RESUMING);
+        task.setExecutionEpoch(task.getExecutionEpoch() + 1L);
         taskRepo.save(task);
 
-        TaskCommand resumeCmd = TaskCommand.resume(
-                task.getTaskId(),
-                task.getTenantId(),
-                task.getContainerId(),
-                req.getCheckpointId(),
-                decision,
-                new LlmConfig(defaultProxyBaseUrl, "internal-scoped-token", defaultPrimaryModel, defaultFastModel),
-                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
-                PolicyConfig.defaults()
-        );
+        TaskCommand resumeCmd = buildResumeCommand(task, task.getContainerId(), req.getCheckpointId(), decision);
         commandDispatcher.dispatch(resumeCmd);
         return req;
     }
@@ -623,10 +644,11 @@ public class TaskOrchestrationService {
 
         AgentTaskEntity prepared = requiresNewTx.execute(status -> {
             AgentTaskEntity sourceTask = requireTask(sourceTaskId);
+            String effectiveModel = sourceTask.getRequestedModel() != null ? sourceTask.getRequestedModel() : defaultPrimaryModel;
             long approvedForkBudget = enforceTenantGovernance(
                     sourceTask.getTenantId(),
                     Math.min(sourceTask.getTokenBudget(), tenantPolicyService.getEffectivePolicy(sourceTask.getTenantId()).maxTokenBudgetPerTask()),
-                    defaultPrimaryModel
+                    effectiveModel
             );
             AgentCheckpointEntity sourceCkpt = loadCheckpoint(sourceTaskId, checkpointId)
                     .orElseThrow(() -> new CraftRuntimeException("Checkpoint not found: " + checkpointId));
@@ -641,6 +663,10 @@ public class TaskOrchestrationService {
             forked.setParentTaskId(sourceTaskId);
             forked.setForkedFromCheckpointId(checkpointId);
             forked.setTokenBudget(approvedForkBudget);
+            forked.setRequestedModel(effectiveModel);
+            forked.setLlmBaseUrl(sourceTask.getLlmBaseUrl() != null ? sourceTask.getLlmBaseUrl() : defaultProxyBaseUrl);
+            forked.setPolicyJson(sourceTask.getPolicyJson());
+            forked.setExecutionEpoch(0L);
             taskRepo.save(forked);
 
             String rewrittenStateJson = rewriteCheckpointForFork(
@@ -676,20 +702,13 @@ public class TaskOrchestrationService {
             transition(t, TaskStatus.ALLOCATING);
             t.setContainerId(lease.containerId());
             t.setLatestCheckpointId(newCkptId);
+            t.setExecutionEpoch(t.getExecutionEpoch() + 1L);
             transition(t, TaskStatus.RUNNING);
             return taskRepo.saveAndFlush(t);
         });
 
-        TaskCommand resumeCmd = TaskCommand.resume(
-                forkedTaskId,
-                prepared.getTenantId(),
-                lease.containerId(),
-                newCkptId,
-                null,
-                new LlmConfig(defaultProxyBaseUrl, "internal-scoped-token", defaultPrimaryModel, defaultFastModel),
-                LimitsConfig.defaults(),
-                PolicyConfig.defaults()
-        );
+        AgentTaskEntity effectiveFork = runningFork != null ? runningFork : prepared;
+        TaskCommand resumeCmd = buildResumeCommand(effectiveFork, lease.containerId(), newCkptId, null);
         try {
             commandDispatcher.dispatch(resumeCmd);
         } catch (RuntimeException dispatchEx) {
@@ -697,7 +716,7 @@ public class TaskOrchestrationService {
             markTaskFailedOutOfTx(forkedTaskId);
             throw dispatchEx;
         }
-        return runningFork != null ? runningFork : prepared;
+        return effectiveFork;
     }
 
     private void markTaskFailedOutOfTx(String taskId) {
@@ -1223,9 +1242,9 @@ public class TaskOrchestrationService {
                 orig.getRepoUrl(),
                 problem,
                 requestedBudget,
-                null,
-                null,
-                null,
+                orig.getLlmBaseUrl(),
+                orig.getRequestedModel(),
+                deserializePolicy(orig.getPolicyJson()),
                 orig.getCallbackUrl(),
                 null,
                 orig.getPriority(),
@@ -1563,8 +1582,27 @@ public class TaskOrchestrationService {
                         return null;
                     }
                     AgentTaskEntity fresh = freshOpt.get();
+                    // Re-validate current tenant governance policy on dequeue (P0 #3.2)
+                    if (tenantPolicyService != null) {
+                        TenantPolicyService.EffectiveTenantPolicy curPol =
+                                tenantPolicyService.getEffectivePolicy(fresh.getTenantId());
+                        String effModel = fresh.getRequestedModel() != null ? fresh.getRequestedModel() : defaultPrimaryModel;
+                        if (!curPol.enabled()) {
+                            transition(fresh, TaskStatus.FAILED);
+                            fresh.setFailureReason("TENANT_SUSPENDED_WHILE_QUEUED: tenant " + fresh.getTenantId() + " is disabled");
+                            taskRepo.saveAndFlush(fresh);
+                            return null;
+                        }
+                        if (!curPol.isModelAllowed(effModel)) {
+                            transition(fresh, TaskStatus.FAILED);
+                            fresh.setFailureReason("MODEL_REVOKED_WHILE_QUEUED: model " + effModel + " is no longer allowed");
+                            taskRepo.saveAndFlush(fresh);
+                            return null;
+                        }
+                    }
                     transition(fresh, TaskStatus.ALLOCATING);
                     fresh.setContainerId(lease.containerId());
+                    fresh.setExecutionEpoch(fresh.getExecutionEpoch() + 1L);
                     transition(fresh, TaskStatus.RUNNING);
                     return taskRepo.saveAndFlush(fresh);
                 });
@@ -1577,26 +1615,12 @@ public class TaskOrchestrationService {
             }
 
             if (activated == null) {
-                // Task was cancelled or claimed concurrently; recycle container with zero leak
+                // Task was cancelled, claimed concurrently, or rejected by updated tenant policy; recycle container cleanly
                 sandboxPool.release(lease.containerId(), true);
                 continue;
             }
 
-            LlmConfig llmConfig = new LlmConfig(
-                    defaultProxyBaseUrl,
-                    "internal-scoped-token",
-                    defaultPrimaryModel,
-                    defaultFastModel
-            );
-            TaskCommand cmd = TaskCommand.start(
-                    activated.getTaskId(),
-                    activated.getTenantId(),
-                    lease.containerId(),
-                    activated.getProblemStatement(),
-                    llmConfig,
-                    new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, activated.getTokenBudget()), 3.0, 60),
-                    PolicyConfig.defaults()
-            );
+            TaskCommand cmd = buildStartCommand(activated, lease.containerId());
             try {
                 commandDispatcher.dispatch(cmd);
             } catch (RuntimeException dispatchEx) {
@@ -1607,6 +1631,59 @@ public class TaskOrchestrationService {
             promoted++;
         }
         return promoted;
+    }
+
+    private TaskCommand buildStartCommand(AgentTaskEntity task, String containerId) {
+        LlmConfig llmConfig = new LlmConfig(
+                task.getLlmBaseUrl() != null && !task.getLlmBaseUrl().isBlank() ? task.getLlmBaseUrl() : defaultProxyBaseUrl,
+                "internal-scoped-token",
+                task.getRequestedModel() != null && !task.getRequestedModel().isBlank() ? task.getRequestedModel() : defaultPrimaryModel,
+                defaultFastModel
+        );
+        return TaskCommand.start(
+                task.getTaskId(),
+                task.getTenantId(),
+                containerId,
+                task.getProblemStatement(),
+                llmConfig,
+                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
+                deserializePolicy(task.getPolicyJson())
+        );
+    }
+
+    private TaskCommand buildResumeCommand(
+            AgentTaskEntity task,
+            String containerId,
+            String checkpointId,
+            ApprovalDecision decision
+    ) {
+        LlmConfig llmConfig = new LlmConfig(
+                task.getLlmBaseUrl() != null && !task.getLlmBaseUrl().isBlank() ? task.getLlmBaseUrl() : defaultProxyBaseUrl,
+                "internal-scoped-token",
+                task.getRequestedModel() != null && !task.getRequestedModel().isBlank() ? task.getRequestedModel() : defaultPrimaryModel,
+                defaultFastModel
+        );
+        return TaskCommand.resume(
+                task.getTaskId(),
+                task.getTenantId(),
+                containerId,
+                checkpointId,
+                decision,
+                llmConfig,
+                new LimitsConfig(40, (int) Math.min(Integer.MAX_VALUE, task.getTokenBudget()), 3.0, 60),
+                deserializePolicy(task.getPolicyJson())
+        );
+    }
+
+    private PolicyConfig deserializePolicy(String policyJson) {
+        if (policyJson == null || policyJson.isBlank()) {
+            return PolicyConfig.defaults();
+        }
+        try {
+            return objectMapper.readValue(policyJson, PolicyConfig.class);
+        } catch (Exception ex) {
+            return PolicyConfig.defaults();
+        }
     }
 
     /**

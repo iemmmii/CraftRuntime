@@ -161,6 +161,20 @@ public class TaskScheduleService {
      * and advances nextRunAt / runCount / lastTaskId cleanly.
      */
     public ScheduleTriggerResult triggerNow(String scheduleId) {
+        return triggerScheduleInternal(scheduleId, null);
+    }
+
+    /**
+     * Triggers a schedule slot with optional deterministic idempotency key (`sched:<id>:<dueEpochSec>`),
+     * preventing duplicate task creation if a pod crashes after submitTask() before updating nextRunAt
+     * or if a leader lease expires mid-batch.
+     */
+    public ScheduleTriggerResult triggerScheduleSlot(String scheduleId, Instant scheduledFor) {
+        String idemKey = "sched:" + scheduleId + ":" + (scheduledFor != null ? scheduledFor.getEpochSecond() : clock.instant().getEpochSecond());
+        return triggerScheduleInternal(scheduleId, idemKey);
+    }
+
+    private ScheduleTriggerResult triggerScheduleInternal(String scheduleId, String idempotencyKey) {
         TaskScheduleEntity sched = requireSchedule(scheduleId);
         String resolvedRepo = sched.getRepoUrl();
         String resolvedProblem = sched.getProblemStatement();
@@ -200,7 +214,7 @@ public class TaskScheduleService {
                 primaryModel,
                 null,
                 null,
-                null,
+                idempotencyKey,
                 sched.getPriority(),
                 tags,
                 true,
@@ -238,7 +252,7 @@ public class TaskScheduleService {
                     .findByEnabledTrueAndNextRunAtLessThanEqualOrderByNextRunAtAsc(clock.instant());
             for (TaskScheduleEntity s : due) {
                 try {
-                    triggerNow(s.getScheduleId());
+                    triggerScheduleSlot(s.getScheduleId(), s.getNextRunAt());
                     fired++;
                 } catch (Exception ex) {
                     log.warn("Scheduled trigger failed for schedule {}: {}", s.getScheduleId(), ex.getMessage());

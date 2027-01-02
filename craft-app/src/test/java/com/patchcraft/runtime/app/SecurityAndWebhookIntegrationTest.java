@@ -9,6 +9,8 @@ import com.patchcraft.runtime.gateway.LlmGatewayProperties;
 import com.patchcraft.runtime.common.contract.AgentEvent;
 import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.TaskStatus;
+import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
+import com.patchcraft.runtime.orchestrator.dispatch.InMemoryCommandDispatcher;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.outbox.RestClientWebhookDeliveryClient;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
@@ -17,6 +19,7 @@ import com.patchcraft.runtime.orchestrator.repository.TenantApiKeyRepository;
 import com.patchcraft.runtime.orchestrator.repository.WebhookOutboxRepository;
 import com.patchcraft.runtime.orchestrator.service.LlmUsageLedgerService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TaskScheduleService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import com.patchcraft.runtime.orchestrator.service.WorkerRegistryService;
@@ -67,6 +70,8 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired LlmGatewayProperties llmGatewayProperties;
     @Autowired WarmSandboxPool sandboxPool;
     @Autowired WorkerRegistryService workerRegistryService;
+    @Autowired CommandDispatcher commandDispatcher;
+    @Autowired TaskScheduleService taskScheduleService;
 
     @AfterEach
     void tearDown() {
@@ -2856,6 +2861,239 @@ class SecurityAndWebhookIntegrationTest {
             try { workerRegistryService.deregisterWorker("w-heavy-c36"); } catch (Exception ignored) {}
             try { workerRegistryService.deregisterWorker("w-light-c36"); } catch (Exception ignored) {}
             try { workerRegistryService.deregisterWorker("w-full-c36"); } catch (Exception ignored) {}
+        }
+    }
+
+    @Test
+    void flywayV15QueuedConfigParityExecutionEpochFencingDurableArtifactsAndScheduleIdempotency() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String ownerToken = jwtTokenService.issueToken("tenant-v15-owner", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String otherToken = jwtTokenService.issueToken("tenant-v15-other", "mallory", Set.of("USER"), Duration.ofMinutes(5));
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+
+        InMemoryCommandDispatcher memDisp = (InMemoryCommandDispatcher) commandDispatcher;
+        String immTaskId = null;
+        String queuedTaskId = null;
+        String revokedTaskId = null;
+        java.util.List<String> leasedFillers = new java.util.ArrayList<>();
+        String schedId = null;
+        try {
+            // 1. P0 #3.2: Immediate vs Queued TaskCommand parity (same primaryModel & PolicyConfig!)
+            String submitBody = """
+                    {
+                      "tenantId": "tenant-v15-owner",
+                      "repoUrl": "https://github.com/pallets/click.git",
+                      "problemStatement": "Fix Sentinel deepcopy preserving custom config",
+                      "tokenBudget": 55000,
+                      "primaryModel": "deepseek-reasoner",
+                      "policy": {
+                        "deny_patterns": ["rm -rf /", "curl http://evil"],
+                        "require_approval_patterns": ["git push"],
+                        "protected_paths": [".env", "secrets/"]
+                      },
+                      "queueIfPoolFull": true
+                    }
+                    """;
+            MvcResult immRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(submitBody))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.status").value("RUNNING"))
+                    .andExpect(jsonPath("$.requestedModel").value("deepseek-reasoner"))
+                    .andReturn();
+            immTaskId = objectMapper.readTree(immRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            // Exhaust ALL WarmSandboxPool slots so the next identical submission queues cleanly in PENDING
+            int maxPoolSlots = sandboxPool.metrics().maxTotal();
+            while (sandboxPool.metrics().activeLeaseCount() < maxPoolSlots && leasedFillers.size() < maxPoolSlots + 2) {
+                leasedFillers.add(sandboxPool.borrow("filler-" + leasedFillers.size()).containerId());
+            }
+            assertThat(sandboxPool.hasAvailableCapacity()).isFalse();
+
+            MvcResult qRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(submitBody))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.status").value("PENDING"))
+                    .andExpect(jsonPath("$.requestedModel").value("deepseek-reasoner"))
+                    .andReturn();
+            queuedTaskId = objectMapper.readTree(qRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            // Also queue a task for a tenant that will get suspended before promotion
+            String revToken = jwtTokenService.issueToken("tenant-v15-revoked", "carol", Set.of("USER"), Duration.ofMinutes(5));
+            MvcResult revRes = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + revToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-v15-revoked",
+                                      "problemStatement": "Queued before suspension",
+                                      "tokenBudget": 10000,
+                                      "queueIfPoolFull": true
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.status").value("PENDING"))
+                    .andReturn();
+            revokedTaskId = objectMapper.readTree(revRes.getResponse().getContentAsString()).get("taskId").asText();
+
+            // Suspend tenant-v15-revoked while queued!
+            tenantPolicyService.upsertPolicy("tenant-v15-revoked", new TenantPolicyService.UpsertPolicyCommand(
+                    "FREE", false, 5, 100000L, 60, 10.0, null, null));
+
+            // Release fillers and promote queue
+            for (String cid : leasedFillers) {
+                sandboxPool.release(cid, true);
+            }
+            leasedFillers.clear();
+            orchestrationService.promoteQueuedPendingTasks();
+
+            // Verify revoked tenant's queued task transitioned to FAILED (never dispatched!)
+            AgentTaskEntity revAfter = orchestrationService.getTask(revokedTaskId);
+            assertThat(revAfter.getStatus()).isEqualTo(TaskStatus.FAILED);
+            assertThat(revAfter.getFailureReason()).contains("TENANT_SUSPENDED_WHILE_QUEUED");
+
+            // Compare dispatched TaskCommands for immediate vs queued task -> IDENTICAL model, proxy, budget & policy!
+            final String fidImm = immTaskId;
+            final String fidQ = queuedTaskId;
+            var cmdImm = memDisp.getDispatched().stream()
+                    .filter(c -> fidImm.equals(c.taskId())).findFirst().orElseThrow();
+            var cmdQ = memDisp.getDispatched().stream()
+                    .filter(c -> fidQ.equals(c.taskId())).findFirst().orElseThrow();
+            assertThat(cmdQ.llmConfig().primaryModel()).isEqualTo(cmdImm.llmConfig().primaryModel()).isEqualTo("deepseek-reasoner");
+            assertThat(cmdQ.llmConfig().baseUrl()).isEqualTo(cmdImm.llmConfig().baseUrl());
+            assertThat(cmdQ.limits().maxTotalTokens()).isEqualTo(cmdImm.limits().maxTotalTokens()).isEqualTo(55000);
+            assertThat(cmdQ.policy().protectedPaths()).isEqualTo(cmdImm.policy().protectedPaths()).contains(".env", "secrets/");
+            assertThat(cmdQ.policy().denyPatterns()).isEqualTo(cmdImm.policy().denyPatterns()).contains("curl http://evil");
+
+            // 2. P0 #3.3: Execution-Epoch Fencing rejects stale resurrected Worker with HTTP 409
+            MvcResult claimA = mockMvc.perform(post("/internal/tasks/{id}/claim", immTaskId)
+                            .param("workerId", "worker-A")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token"))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            long epochA = objectMapper.readTree(claimA.getResponse().getContentAsString()).get("executionEpoch").asLong();
+
+            MvcResult claimB = mockMvc.perform(post("/internal/tasks/{id}/claim", immTaskId)
+                            .param("workerId", "worker-B")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token"))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            long epochB = objectMapper.readTree(claimB.getResponse().getContentAsString()).get("executionEpoch").asLong();
+            assertThat(epochB).isGreaterThan(epochA);
+
+            // Stale worker A rejected on events, checkpoints AND artifacts with HTTP 409 STALE_EXECUTION_EPOCH!
+            mockMvc.perform(post("/internal/events")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochA))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "event_id": "evt_stale_a",
+                                      "task_id": "%s",
+                                      "seq_id": 1,
+                                      "timestamp": "2027-01-02T12:00:00Z",
+                                      "event_type": "THOUGHT",
+                                      "step_count": 1,
+                                      "payload": {"text": "late zombie write"}
+                                    }
+                                    """.formatted(immTaskId)))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("STALE_EXECUTION_EPOCH"));
+
+            mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochA))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"artifactType": "PATCH", "contentText": "stale diff"}
+                                    """))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("STALE_EXECUTION_EPOCH"));
+
+            // 3. P0 #3.5: Active worker B uploads verified patch + finishes task (recycling sandbox),
+            //    yet tenant still downloads verified patch with matching SHA-256 while other tenant gets 403!
+            String patchText = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n";
+            MvcResult artRes = mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of(
+                                    "artifactType", "PATCH",
+                                    "filename", "changes.patch",
+                                    "contentText", patchText,
+                                    "verified", true,
+                                    "baseCommit", "abc1234"
+                            ))))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.verified").value(true))
+                    .andReturn();
+            String expectedSha = objectMapper.readTree(artRes.getResponse().getContentAsString()).get("sha256Checksum").asText();
+
+            // Finish task so sandbox container is recycled
+            mockMvc.perform(post("/internal/events")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "event_id": "evt_done_b",
+                                      "task_id": "%s",
+                                      "seq_id": 1,
+                                      "timestamp": "2027-01-02T12:01:00Z",
+                                      "event_type": "TASK_FINISHED",
+                                      "step_count": 2,
+                                      "payload": {"exit_status": "Submitted"}
+                                    }
+                                    """.formatted(immTaskId)))
+                    .andExpect(status().isAccepted());
+
+            // Cross-tenant download denied (403)
+            mockMvc.perform(get("/api/tasks/{id}/artifacts/PATCH/download", immTaskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherToken))
+                    .andExpect(status().isForbidden());
+
+            // Owning tenant downloads verified patch with matching SHA-256 AFTER sandbox recycle!
+            MvcResult dl = mockMvc.perform(get("/api/tasks/{id}/artifacts/PATCH/download", immTaskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            assertThat(dl.getResponse().getHeader("X-Craft-Artifact-Sha256")).isEqualTo(expectedSha);
+            assertThat(dl.getResponse().getContentAsString()).isEqualTo(patchText);
+
+            // 4. P1 #4.1: Deterministic schedule slot idempotency prevents duplicate task on crash/replay
+            MvcResult sRes = mockMvc.perform(post("/api/schedules")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-v15-owner",
+                                      "name": "idempotent-slot-check",
+                                      "intervalSeconds": 300,
+                                      "problemStatement": "Nightly audit"
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            schedId = objectMapper.readTree(sRes.getResponse().getContentAsString()).get("scheduleId").asText();
+            Instant slot = Instant.parse("2027-01-03T00:00:00Z");
+            var run1 = taskScheduleService.triggerScheduleSlot(schedId, slot);
+            var run2 = taskScheduleService.triggerScheduleSlot(schedId, slot);
+            assertThat(run2.taskId()).isEqualTo(run1.taskId());
+            orchestrationService.cancelTask(run1.taskId());
+        } finally {
+            for (String cid : leasedFillers) {
+                sandboxPool.release(cid, true);
+            }
+            if (immTaskId != null) orchestrationService.cancelTask(immTaskId);
+            if (queuedTaskId != null) orchestrationService.cancelTask(queuedTaskId);
+            if (revokedTaskId != null) orchestrationService.cancelTask(revokedTaskId);
+            if (schedId != null) {
+                try { taskScheduleService.deleteSchedule(schedId); } catch (Exception ignored) {}
+            }
+            try { tenantPolicyService.deletePolicy("tenant-v15-revoked"); } catch (Exception ignored) {}
         }
     }
 }
