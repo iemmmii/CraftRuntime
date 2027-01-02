@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
+import com.patchcraft.runtime.orchestrator.domain.SubmitTaskCommand;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
@@ -138,17 +139,14 @@ public class GitHubWebhookController {
         String problemStatement = "GitHub Issue #" + issueNumber + ": " + title + "\n\n" + body + extraInstruction;
         String tenantId = "gh-" + repoOwner;
         AgentTaskEntity task = orchestrationService.submitTask(
-                tenantId,
-                repoUrl,
-                problemStatement,
-                120_000L,
-                null,
-                null,
-                null,
-                commentsUrl,
-                idempotencyKey,
-                priority,
-                tags
+                SubmitTaskCommand.builder(tenantId, problemStatement)
+                        .repoUrl(repoUrl)
+                        .tokenBudget(120_000L)
+                        .callbackUrl(commentsUrl)
+                        .idempotencyKey(idempotencyKey)
+                        .priority(priority)
+                        .tags(tags)
+                        .build()
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         auditLogService.record(

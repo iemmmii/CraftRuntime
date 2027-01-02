@@ -2,6 +2,7 @@ package com.patchcraft.runtime.orchestrator.service;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.orchestrator.domain.SubmitTaskCommand;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskScheduleEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskTemplateEntity;
@@ -206,20 +207,17 @@ public class TaskScheduleService {
         }
 
         AgentTaskEntity submitted = orchestrationService.submitTask(
-                sched.getTenantId(),
-                resolvedRepo,
-                resolvedProblem,
-                tokenBudget,
-                null,
-                primaryModel,
-                null,
-                null,
-                idempotencyKey,
-                sched.getPriority(),
-                tags,
-                true,
-                maxRetries,
-                timeoutSec
+                SubmitTaskCommand.builder(sched.getTenantId(), resolvedProblem)
+                        .repoUrl(resolvedRepo)
+                        .tokenBudget(tokenBudget)
+                        .primaryModel(primaryModel)
+                        .idempotencyKey(idempotencyKey)
+                        .priority(sched.getPriority())
+                        .tags(tags)
+                        .queueIfPoolFull(true)
+                        .maxRetries(maxRetries)
+                        .timeoutSeconds(timeoutSec)
+                        .build()
         );
 
         Instant now = clock.instant();

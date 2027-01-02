@@ -99,4 +99,28 @@ public interface AgentTaskRepository extends JpaRepository<AgentTaskEntity, Stri
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE AgentTaskEntity t SET t.updatedAt = :updatedAt WHERE t.taskId = :taskId")
     int touchHeartbeat(@Param("taskId") String taskId, @Param("updatedAt") Instant updatedAt);
+
+    /**
+     * Database-side per-tenant aggregation projection eliminating full-table entity hydration in
+     * FinOps leaderboard queries (ARCHITECTURE_REVIEW §3.4).
+     */
+    interface TenantTaskAggregate {
+        String getTenantId();
+        long getTotalTasks();
+        long getCompletedTasks();
+        long getFailedTasks();
+        long getRetriedTasks();
+        long getTotalTokensUsed();
+        double getTotalCostUsd();
+    }
+
+    @Query("SELECT t.tenantId AS tenantId, " +
+            "COUNT(t) AS totalTasks, " +
+            "SUM(CASE WHEN t.status = com.patchcraft.runtime.common.contract.TaskStatus.COMPLETED THEN 1L ELSE 0L END) AS completedTasks, " +
+            "SUM(CASE WHEN t.status = com.patchcraft.runtime.common.contract.TaskStatus.FAILED THEN 1L ELSE 0L END) AS failedTasks, " +
+            "SUM(CASE WHEN t.retryCount > 0 THEN 1L ELSE 0L END) AS retriedTasks, " +
+            "COALESCE(SUM(t.tokenUsed), 0L) AS totalTokensUsed, " +
+            "COALESCE(SUM(t.costUsd), 0.0) AS totalCostUsd " +
+            "FROM AgentTaskEntity t GROUP BY t.tenantId")
+    List<TenantTaskAggregate> aggregateTaskStatsByTenant();
 }

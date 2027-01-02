@@ -7,6 +7,8 @@ import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.PolicyConfig;
 import com.patchcraft.runtime.common.contract.TaskStatus;
+import com.patchcraft.runtime.common.contract.VerificationConfig;
+import com.patchcraft.runtime.orchestrator.domain.SubmitTaskCommand;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
@@ -137,26 +139,7 @@ public class TaskController {
         if (drainStateManager.isDraining()) {
             throw new DrainStateManager.NodeDrainingException("CraftRuntime node is draining for rolling upgrade");
         }
-        AgentTaskEntity task = orchestrationService.submitTask(
-                req.tenantId(),
-                req.repoUrl(),
-                req.problemStatement(),
-                req.tokenBudget(),
-                null,
-                req.primaryModel(),
-                req.policy(),
-                req.callbackUrl(),
-                idempotencyKey,
-                req.priority(),
-                req.tags(),
-                Boolean.TRUE.equals(req.queueIfPoolFull()),
-                req.maxRetries(),
-                req.timeoutSeconds(),
-                req.baseCommit(),
-                req.verificationMode(),
-                req.verifyCommand(),
-                req.regressionCommand()
-        );
+        AgentTaskEntity task = orchestrationService.submitTask(toSubmitTaskCommand(req, idempotencyKey));
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         auditLogService.record(
                 task.getTenantId(),
@@ -166,6 +149,26 @@ public class TaskController {
                 Map.of("token_budget", task.getTokenBudget(), "status", task.getStatus().name())
         );
         return task;
+    }
+
+    /** Single canonical DTO -> SubmitTaskCommand mapper shared by single & batch submission (F21). */
+    static SubmitTaskCommand toSubmitTaskCommand(SubmitTaskRequest req, String idempotencyKey) {
+        return SubmitTaskCommand.builder(req.tenantId(), req.problemStatement())
+                .repoUrl(req.repoUrl())
+                .tokenBudget(req.tokenBudget())
+                .primaryModel(req.primaryModel())
+                .policy(req.policy())
+                .callbackUrl(req.callbackUrl())
+                .idempotencyKey(idempotencyKey)
+                .priority(req.priority())
+                .tags(req.tags())
+                .queueIfPoolFull(Boolean.TRUE.equals(req.queueIfPoolFull()))
+                .maxRetries(req.maxRetries())
+                .timeoutSeconds(req.timeoutSeconds())
+                .baseCommit(req.baseCommit())
+                .verification(new VerificationConfig(
+                        req.verificationMode(), req.verifyCommand(), req.regressionCommand()))
+                .build();
     }
 
     @GetMapping
@@ -378,22 +381,7 @@ public class TaskController {
                     throw new IllegalArgumentException("Each batch item requires non-blank tenantId and problemStatement");
                 }
                 TenantContext.assertTenantAccess(item.tenantId());
-                AgentTaskEntity created = orchestrationService.submitTask(
-                        item.tenantId(),
-                        item.repoUrl(),
-                        item.problemStatement(),
-                        item.tokenBudget(),
-                        null,
-                        item.primaryModel(),
-                        item.policy(),
-                        item.callbackUrl(),
-                        null,
-                        item.priority(),
-                        item.tags(),
-                        Boolean.TRUE.equals(item.queueIfPoolFull()),
-                        item.maxRetries(),
-                        item.timeoutSeconds()
-                );
+                AgentTaskEntity created = orchestrationService.submitTask(toSubmitTaskCommand(item, null));
                 budgetTracker.setBudget(created.getTaskId(), created.getTokenBudget());
                 items.add(new BatchSubmitItemResult(i, true, created.getTaskId(), created.getStatus().name(), null));
                 okCount++;

@@ -16,6 +16,7 @@ import com.patchcraft.runtime.common.exception.TenantSuspendedException;
 import com.patchcraft.runtime.orchestrator.dispatch.CommandDispatcher;
 import com.patchcraft.runtime.orchestrator.domain.ExecutionOwnershipPolicy;
 import com.patchcraft.runtime.orchestrator.domain.RepairVerdictEvaluator;
+import com.patchcraft.runtime.orchestrator.domain.SubmitTaskCommand;
 import com.patchcraft.runtime.orchestrator.lock.DistributedLeaseLock;
 import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
@@ -289,6 +290,52 @@ public class TaskOrchestrationService {
             String verifyCommand,
             String regressionCommand
     ) {
+        return submitTask(new SubmitTaskCommand(
+                tenantId,
+                repoUrl,
+                problemStatement,
+                tokenBudget,
+                llmProxyBaseUrl,
+                primaryModel,
+                policy,
+                callbackUrl,
+                idempotencyKey,
+                priority,
+                tags,
+                queueIfPoolFull,
+                maxRetries,
+                timeoutSeconds,
+                baseCommit,
+                new VerificationConfig(verificationMode, verifyCommand, regressionCommand)
+        ));
+    }
+
+    /**
+     * Canonical single submission entry point consuming immutable {@link SubmitTaskCommand}.
+     * All external/internal callers (single, batch, manual retry, Watchdog auto-retry, templates,
+     * schedules, webhooks) converge here so defaults, governance, and verification policies are uniform (F21-F22).
+     */
+    public AgentTaskEntity submitTask(SubmitTaskCommand cmd) {
+        if (cmd == null) {
+            throw new IllegalArgumentException("SubmitTaskCommand must not be null");
+        }
+        String tenantId = cmd.tenantId();
+        String repoUrl = cmd.repoUrl();
+        String problemStatement = cmd.problemStatement();
+        Long tokenBudget = cmd.tokenBudget();
+        String llmProxyBaseUrl = cmd.llmProxyBaseUrl();
+        String primaryModel = cmd.primaryModel();
+        PolicyConfig policy = cmd.policy();
+        String callbackUrl = cmd.callbackUrl();
+        String idempotencyKey = cmd.idempotencyKey();
+        Integer priority = cmd.priority();
+        List<String> tags = cmd.tags();
+        boolean queueIfPoolFull = cmd.queueIfPoolFull();
+        Integer maxRetries = cmd.maxRetries();
+        Integer timeoutSeconds = cmd.timeoutSeconds();
+        String baseCommit = cmd.baseCommit();
+        VerificationConfig rawVer = cmd.verification() != null ? cmd.verification() : VerificationConfig.optional();
+
         String cleanCallback = (callbackUrl != null && !callbackUrl.isBlank()) ? callbackUrl.trim() : null;
         if (cleanCallback != null) {
             webhookOutboxService.validateCallbackUrl(cleanCallback);
@@ -308,9 +355,12 @@ public class TaskOrchestrationService {
         }
         String normalizedTagsCsv = normalizeTagsCsv(tags);
         String cleanBaseCommit = (baseCommit != null && !baseCommit.isBlank()) ? baseCommit.trim() : null;
-        String normVerMode = VerificationConfig.normalizeMode(verificationMode);
-        String cleanVerifyCmd = (verifyCommand != null && !verifyCommand.isBlank()) ? verifyCommand.trim() : null;
-        String cleanRegrCmd = (regressionCommand != null && !regressionCommand.isBlank()) ? regressionCommand.trim() : null;
+        VerificationConfig validatedVer = VerificationConfig.validateAndNormalize(
+                rawVer.mode(), rawVer.verifyCommand(), rawVer.regressionCommand()
+        );
+        String normVerMode = validatedVer.mode();
+        String cleanVerifyCmd = validatedVer.verifyCommand();
+        String cleanRegrCmd = validatedVer.regressionCommand();
 
         String cleanIdem = (idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null;
         if (cleanIdem != null) {
@@ -396,9 +446,9 @@ public class TaskOrchestrationService {
         });
 
         AgentTaskEntity effectiveTask = runningTask != null ? runningTask : claimed;
-        TaskCommand cmd = buildStartCommand(effectiveTask, lease.containerId());
+        TaskCommand startCmd = buildStartCommand(effectiveTask, lease.containerId());
         try {
-            commandDispatcher.dispatch(cmd);
+            commandDispatcher.dispatch(startCmd);
         } catch (RuntimeException dispatchEx) {
             sandboxPool.release(lease.containerId(), false);
             markTaskFailedOutOfTx(taskId);
@@ -576,6 +626,7 @@ public class TaskOrchestrationService {
                 }
                 RepairVerdictEvaluator.VerdictDecision decision = RepairVerdictEvaluator.evaluate(
                         task.getVerificationMode(),
+                        task.getRegressionCommand(),
                         artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "PATCH"),
                         artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "VERIFICATION_REPORT"),
                         EventType.TASK_FINISHED,
@@ -596,6 +647,7 @@ public class TaskOrchestrationService {
                 if (!task.getStatus().isTerminal()) {
                     RepairVerdictEvaluator.VerdictDecision decision = RepairVerdictEvaluator.evaluate(
                             task.getVerificationMode(),
+                            task.getRegressionCommand(),
                             artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "PATCH"),
                             artifactRepo.findByTaskIdAndArtifactType(task.getTaskId(), "VERIFICATION_REPORT"),
                             EventType.TASK_FAILED,
@@ -710,32 +762,39 @@ public class TaskOrchestrationService {
 
     /**
      * Human-in-the-Loop approval endpoint: validates WAITING_APPROVAL state, persists audit decision,
-     * transitions WAITING_APPROVAL -> RESUMING, and dispatches RESUME TaskCommand to any free worker.
+     * transitions WAITING_APPROVAL -> RESUMING inside an isolated DB transaction, and dispatches the
+     * RESUME TaskCommand strictly AFTER DB commit so workers never observe uncommitted state or receive
+     * phantom commands on rollback (ARCHITECTURE_REVIEW §3.3).
      */
-    @Transactional
     public ApprovalRequestEntity submitApprovalDecision(String approvalId, ApprovalDecision decision) {
-        ApprovalRequestEntity req = approvalRepo.findById(approvalId)
-                .orElseThrow(() -> new CraftRuntimeException("Approval request not found: " + approvalId));
-        if (!"PENDING".equals(req.getStatus())) {
-            throw new CraftRuntimeException("Approval " + approvalId + " already decided with status " + req.getStatus());
-        }
+        record CommittedApproval(ApprovalRequestEntity request, TaskCommand resumeCommand) {}
 
-        AgentTaskEntity task = requireTask(req.getTaskId());
-        TaskStateMachine.assertTransition(task.getTaskId(), task.getStatus(), TaskStatus.RESUMING);
+        CommittedApproval committed = requiresNewTx.execute(status -> {
+            ApprovalRequestEntity req = approvalRepo.findById(approvalId)
+                    .orElseThrow(() -> new CraftRuntimeException("Approval request not found: " + approvalId));
+            if (!"PENDING".equals(req.getStatus())) {
+                throw new CraftRuntimeException("Approval " + approvalId + " already decided with status " + req.getStatus());
+            }
 
-        req.setStatus(Boolean.TRUE.equals(decision.approved()) ? "APPROVED" : "REJECTED");
-        req.setReviewerId(decision.reviewerId());
-        req.setDecisionJson(toJson(decision));
-        req.setDecidedAt(Instant.now());
-        approvalRepo.save(req);
+            AgentTaskEntity task = requireTask(req.getTaskId());
+            TaskStateMachine.assertTransition(task.getTaskId(), task.getStatus(), TaskStatus.RESUMING);
 
-        transition(task, TaskStatus.RESUMING);
-        task.setExecutionEpoch(task.getExecutionEpoch() + 1L);
-        taskRepo.save(task);
+            req.setStatus(Boolean.TRUE.equals(decision.approved()) ? "APPROVED" : "REJECTED");
+            req.setReviewerId(decision.reviewerId());
+            req.setDecisionJson(toJson(decision));
+            req.setDecidedAt(Instant.now());
+            ApprovalRequestEntity savedReq = approvalRepo.saveAndFlush(req);
 
-        TaskCommand resumeCmd = buildResumeCommand(task, task.getContainerId(), req.getCheckpointId(), decision);
-        commandDispatcher.dispatch(resumeCmd);
-        return req;
+            transition(task, TaskStatus.RESUMING);
+            task.setExecutionEpoch(task.getExecutionEpoch() + 1L);
+            AgentTaskEntity savedTask = taskRepo.saveAndFlush(task);
+
+            TaskCommand resumeCmd = buildResumeCommand(savedTask, savedTask.getContainerId(), savedReq.getCheckpointId(), decision);
+            return new CommittedApproval(savedReq, resumeCmd);
+        });
+
+        commandDispatcher.dispatch(committed.resumeCommand());
+        return committed.request();
     }
 
     /**
@@ -767,9 +826,12 @@ public class TaskOrchestrationService {
             forked.setParentTaskId(sourceTaskId);
             forked.setForkedFromCheckpointId(checkpointId);
             forked.setTokenBudget(approvedForkBudget);
-            forked.setRequestedModel(effectiveModel);
-            forked.setLlmBaseUrl(sourceTask.getLlmBaseUrl() != null ? sourceTask.getLlmBaseUrl() : defaultProxyBaseUrl);
-            forked.setPolicyJson(sourceTask.getPolicyJson());
+            SubmitTaskCommand.copyInheritedConfigForFork(
+                    sourceTask,
+                    forked,
+                    effectiveModel,
+                    sourceTask.getLlmBaseUrl() != null ? sourceTask.getLlmBaseUrl() : defaultProxyBaseUrl
+            );
             forked.setExecutionEpoch(0L);
             taskRepo.save(forked);
 
@@ -1226,8 +1288,9 @@ public class TaskOrchestrationService {
     ) {}
 
     /**
-     * Multi-tenant FinOps & reliability chargeback leaderboard combining task lifecycle aggregates
-     * with Flyway V8 LLM FinOps ledger reports.
+     * Multi-tenant FinOps & reliability chargeback leaderboard combining database-aggregated task
+     * lifecycle metrics (zero full-table findAll hydration; ARCHITECTURE_REVIEW §3.4) with Flyway V8
+     * LLM FinOps ledger reports.
      */
     @Transactional(readOnly = true)
     public List<TenantLeaderboardEntry> getTenantLeaderboard(
@@ -1236,31 +1299,24 @@ public class TaskOrchestrationService {
             Map<String, LlmUsageLedgerService.FinOpsReport> finOpsByTenant
     ) {
         int safeLimit = Math.min(100, Math.max(1, limit));
-        Map<String, List<AgentTaskEntity>> tasksByTenant = new LinkedHashMap<>();
-        for (AgentTaskEntity t : taskRepo.findAll()) {
-            tasksByTenant.computeIfAbsent(t.getTenantId(), k -> new ArrayList<>()).add(t);
+        Map<String, AgentTaskRepository.TenantTaskAggregate> aggByTenant = new LinkedHashMap<>();
+        for (AgentTaskRepository.TenantTaskAggregate agg : taskRepo.aggregateTaskStatsByTenant()) {
+            aggByTenant.put(agg.getTenantId(), agg);
         }
-        java.util.Set<String> allTenants = new LinkedHashSet<>(tasksByTenant.keySet());
+        java.util.Set<String> allTenants = new LinkedHashSet<>(aggByTenant.keySet());
         if (finOpsByTenant != null) {
             allTenants.addAll(finOpsByTenant.keySet());
         }
 
         List<TenantLeaderboardEntry> rows = new ArrayList<>(allTenants.size());
         for (String tid : allTenants) {
-            List<AgentTaskEntity> tList = tasksByTenant.getOrDefault(tid, List.of());
-            long totalTasks = tList.size();
-            long completed = 0L;
-            long failed = 0L;
-            long retried = 0L;
-            long tokens = 0L;
-            double taskCost = 0.0;
-            for (AgentTaskEntity t : tList) {
-                if (t.getStatus() == TaskStatus.COMPLETED) completed++;
-                if (t.getStatus() == TaskStatus.FAILED) failed++;
-                if (t.getRetryCount() > 0) retried++;
-                tokens += t.getTokenUsed();
-                taskCost += t.getCostUsd();
-            }
+            AgentTaskRepository.TenantTaskAggregate agg = aggByTenant.get(tid);
+            long totalTasks = agg != null ? agg.getTotalTasks() : 0L;
+            long completed = agg != null ? agg.getCompletedTasks() : 0L;
+            long failed = agg != null ? agg.getFailedTasks() : 0L;
+            long retried = agg != null ? agg.getRetriedTasks() : 0L;
+            long tokens = agg != null ? agg.getTotalTokensUsed() : 0L;
+            double taskCost = agg != null ? agg.getTotalCostUsd() : 0.0;
             LlmUsageLedgerService.FinOpsReport fin = finOpsByTenant != null ? finOpsByTenant.get(tid) : null;
             double effectiveCost = Math.max(taskCost, fin != null ? fin.totalCostUsd() : 0.0);
             long effectiveTokens = Math.max(tokens, fin != null ? (fin.totalPromptTokens() + fin.totalCompletionTokens()) : 0L);
@@ -1332,41 +1388,13 @@ public class TaskOrchestrationService {
             throw new IllegalArgumentException(
                     "Only FAILED or CANCELLED tasks can be retried (current status=" + orig.getStatus() + ")");
         }
-        List<String> origTags = new ArrayList<>();
-        if (orig.getTagsCsv() != null && !orig.getTagsCsv().isBlank()) {
-            for (String tk : orig.getTagsCsv().split(",")) {
-                String clean = tk.trim();
-                if (!clean.isEmpty()) {
-                    origTags.add(clean);
-                }
-            }
-        }
-        if (!origTags.contains("retry") && origTags.size() < 8) {
-            origTags.add("retry");
-        }
-        String problem = (overrideInstruction != null && !overrideInstruction.isBlank())
-                ? (orig.getProblemStatement() + "\n\n[Retry Guidance] " + overrideInstruction.trim())
-                : orig.getProblemStatement();
-        long requestedBudget = (overrideTokenBudget != null && overrideTokenBudget > 0)
-                ? overrideTokenBudget
-                : orig.getTokenBudget();
-
-        AgentTaskEntity created = submitTask(
-                orig.getTenantId(),
-                orig.getRepoUrl(),
-                problem,
-                requestedBudget,
-                orig.getLlmBaseUrl(),
-                orig.getRequestedModel(),
+        SubmitTaskCommand retryCmd = SubmitTaskCommand.forManualRetry(
+                orig,
                 deserializePolicy(orig.getPolicyJson()),
-                orig.getCallbackUrl(),
-                null,
-                orig.getPriority(),
-                origTags,
-                false,
-                orig.getMaxRetries(),
-                orig.getTimeoutSeconds()
+                overrideTokenBudget,
+                overrideInstruction
         );
+        AgentTaskEntity created = submitTask(retryCmd);
         return requiresNewTx.execute(status -> {
             AgentTaskEntity fresh = requireTask(created.getTaskId());
             fresh.setParentTaskId(orig.getTaskId());
@@ -1886,34 +1914,11 @@ public class TaskOrchestrationService {
 
                 if (reapedEntity.getRetryCount() < reapedEntity.getMaxRetries()) {
                     try {
-                        List<String> autoTags = new ArrayList<>();
-                        if (reapedEntity.getTagsCsv() != null && !reapedEntity.getTagsCsv().isBlank()) {
-                            for (String tk : reapedEntity.getTagsCsv().split(",")) {
-                                String clean = tk.trim();
-                                if (!clean.isEmpty()) {
-                                    autoTags.add(clean);
-                                }
-                            }
-                        }
-                        if (!autoTags.contains("auto-retry") && autoTags.size() < 8) {
-                            autoTags.add("auto-retry");
-                        }
-                        AgentTaskEntity child = submitTask(
-                                reapedEntity.getTenantId(),
-                                reapedEntity.getRepoUrl(),
-                                reapedEntity.getProblemStatement(),
-                                reapedEntity.getTokenBudget(),
-                                null,
-                                null,
-                                null,
-                                reapedEntity.getCallbackUrl(),
-                                null,
-                                reapedEntity.getPriority(),
-                                autoTags,
-                                true,
-                                reapedEntity.getMaxRetries(),
-                                reapedEntity.getTimeoutSeconds()
+                        SubmitTaskCommand autoRetryCmd = SubmitTaskCommand.forAutoRetry(
+                                reapedEntity,
+                                deserializePolicy(reapedEntity.getPolicyJson())
                         );
+                        AgentTaskEntity child = submitTask(autoRetryCmd);
                         requiresNewTx.executeWithoutResult(status -> {
                             AgentTaskEntity freshChild = requireTask(child.getTaskId());
                             freshChild.setParentTaskId(reapedEntity.getTaskId());

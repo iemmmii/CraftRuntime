@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.patchcraft.runtime.common.contract.RepairVerdict;
 import com.patchcraft.runtime.common.contract.VerificationConfig;
 import com.patchcraft.runtime.common.exception.RepairReviewConflictException;
+import com.patchcraft.runtime.orchestrator.domain.RepairVerdictEvaluator;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.RepairReviewEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskArtifactEntity;
@@ -13,7 +14,10 @@ import com.patchcraft.runtime.orchestrator.repository.RepairReviewRepository;
 import com.patchcraft.runtime.orchestrator.repository.TaskArtifactRepository;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -111,17 +115,24 @@ public class RepairReviewService {
     private final TaskArtifactRepository artifactRepo;
     private final RepairReviewRepository reviewRepo;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate requiresNewTx;
+    private final TransactionTemplate readOnlyTx;
 
     public RepairReviewService(
             AgentTaskRepository taskRepo,
             TaskArtifactRepository artifactRepo,
             RepairReviewRepository reviewRepo,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            PlatformTransactionManager txManager
     ) {
         this.taskRepo = taskRepo;
         this.artifactRepo = artifactRepo;
         this.reviewRepo = reviewRepo;
         this.objectMapper = objectMapper;
+        this.requiresNewTx = new TransactionTemplate(txManager);
+        this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.readOnlyTx = new TransactionTemplate(txManager);
+        this.readOnlyTx.setReadOnly(true);
     }
 
     @Transactional(readOnly = true)
@@ -178,7 +189,11 @@ public class RepairReviewService {
         );
     }
 
-    @Transactional
+    /**
+     * Submits a human review decision with strict patch-version binding, race-safe idempotency
+     * outside any failed transaction (preventing Hibernate rollback-only contamination under concurrent
+     * duplicate requests; ARCHITECTURE_REVIEW §3.3), and strict current-version verification gating (F23).
+     */
     public ReviewEntryView submitReviewDecision(
             String taskId,
             SubmitReviewCommand cmd,
@@ -197,20 +212,70 @@ public class RepairReviewService {
         }
         String cleanReviewer = (reviewerId != null && !reviewerId.isBlank()) ? reviewerId.trim() : "reviewer";
         String cleanIdem = (idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null;
+        String expectedSha = cmd.expectedPatchSha256() != null ? cmd.expectedPatchSha256().trim() : "";
 
         if (cleanIdem != null) {
-            Optional<RepairReviewEntity> existing = reviewRepo.findByTaskIdAndIdempotencyKey(taskId, cleanIdem);
-            if (existing.isPresent()) {
-                return toView(existing.get());
+            Optional<RepairReviewEntity> existing = readOnlyTx.execute(
+                    s -> reviewRepo.findByTaskIdAndIdempotencyKey(taskId, cleanIdem));
+            if (existing != null && existing.isPresent()) {
+                return resolveIdempotentExisting(taskId, existing.get(), normDecision, expectedSha);
             }
         }
 
+        try {
+            return requiresNewTx.execute(status -> executeReviewWriteInTx(
+                    taskId, cmd, normDecision, cleanReviewer, cleanIdem, expectedSha
+            ));
+        } catch (DataIntegrityViolationException dupEx) {
+            // Execute recovery lookup in a clean read-only transaction AFTER the failed write tx rolled back
+            if (cleanIdem != null) {
+                Optional<RepairReviewEntity> winner = readOnlyTx.execute(
+                        s -> reviewRepo.findByTaskIdAndIdempotencyKey(taskId, cleanIdem));
+                if (winner != null && winner.isPresent()) {
+                    return resolveIdempotentExisting(taskId, winner.get(), normDecision, expectedSha);
+                }
+            }
+            throw dupEx;
+        }
+    }
+
+    private ReviewEntryView resolveIdempotentExisting(
+            String taskId,
+            RepairReviewEntity existing,
+            String requestedDecision,
+            String expectedPatchSha
+    ) {
+        boolean decisionMismatch = !existing.getDecision().equalsIgnoreCase(requestedDecision);
+        boolean shaMismatch = !expectedPatchSha.isBlank()
+                && !"NO_PATCH".equals(existing.getPatchSha256())
+                && !existing.getPatchSha256().equalsIgnoreCase(expectedPatchSha);
+        if (decisionMismatch || shaMismatch) {
+            throw new RepairReviewConflictException(
+                    "IDEMPOTENCY_CONFLICT",
+                    taskId,
+                    expectedPatchSha,
+                    existing.getPatchSha256(),
+                    "Idempotency-Key was already used with decision=" + existing.getDecision()
+                            + " on patch " + shortSha(existing.getPatchSha256())
+            );
+        }
+        return toView(existing);
+    }
+
+    private ReviewEntryView executeReviewWriteInTx(
+            String taskId,
+            SubmitReviewCommand cmd,
+            String normDecision,
+            String cleanReviewer,
+            String cleanIdem,
+            String expectedSha
+    ) {
         AgentTaskEntity task = taskRepo.findById(taskId)
                 .orElseThrow(() -> new NoSuchElementException("Task not found: " + taskId));
 
         Optional<TaskArtifactEntity> patchOpt = artifactRepo.findByTaskIdAndArtifactType(taskId, "PATCH");
+        Optional<TaskArtifactEntity> verOpt = artifactRepo.findByTaskIdAndArtifactType(taskId, "VERIFICATION_REPORT");
         String currentPatchSha = patchOpt.map(TaskArtifactEntity::getSha256Checksum).orElse("");
-        String expectedSha = cmd.expectedPatchSha256() != null ? cmd.expectedPatchSha256().trim() : "";
 
         // Stale-page / patch-changed version guard: reviewer MUST decide on the exact latest patch SHA-256!
         if (patchOpt.isPresent()) {
@@ -249,20 +314,21 @@ public class RepairReviewService {
         if ("ACCEPTED".equals(normDecision)) {
             boolean strict = VerificationConfig.MODE_STRICT_TESTS.equals(
                     VerificationConfig.normalizeMode(task.getVerificationMode()));
-            boolean verifiedVerdict = task.getRepairVerdict() == RepairVerdict.VERIFIED
-                    || task.getRepairVerdict() == RepairVerdict.ALREADY_RESOLVED;
-            boolean patchVerified = patchOpt.map(TaskArtifactEntity::isVerified).orElse(false);
-            if (strict && !(verifiedVerdict || patchVerified)) {
-                if (!Boolean.TRUE.equals(cmd.allowUnverifiedOverride())) {
-                    throw new RepairReviewConflictException(
-                            "UNVERIFIED_PATCH_BLOCKED",
-                            taskId,
-                            expectedSha,
-                            currentPatchSha,
-                            "Cannot ACCEPT a STRICT_TESTS task without passing verification unless allowUnverifiedOverride=true."
-                    );
+            if (strict) {
+                boolean currentVersionVerified = isCurrentVersionVerified(task, patchOpt, verOpt, currentPatchSha);
+                if (!currentVersionVerified) {
+                    if (!Boolean.TRUE.equals(cmd.allowUnverifiedOverride())) {
+                        throw new RepairReviewConflictException(
+                                "UNVERIFIED_PATCH_BLOCKED",
+                                taskId,
+                                expectedSha,
+                                currentPatchSha,
+                                "Cannot ACCEPT a STRICT_TESTS task whose current patch (" + shortSha(currentPatchSha)
+                                        + ") lacks passing bound verification evidence unless allowUnverifiedOverride=true."
+                        );
+                    }
+                    unverifiedOverride = true;
                 }
-                unverifiedOverride = true;
             }
         }
 
@@ -278,18 +344,7 @@ public class RepairReviewService {
         review.setUnverifiedOverride(unverifiedOverride);
         review.setCreatedAt(Instant.now());
 
-        RepairReviewEntity savedReview;
-        try {
-            savedReview = reviewRepo.saveAndFlush(review);
-        } catch (DataIntegrityViolationException dupEx) {
-            if (cleanIdem != null) {
-                Optional<RepairReviewEntity> winner = reviewRepo.findByTaskIdAndIdempotencyKey(taskId, cleanIdem);
-                if (winner.isPresent()) {
-                    return toView(winner.get());
-                }
-            }
-            throw dupEx;
-        }
+        RepairReviewEntity savedReview = reviewRepo.saveAndFlush(review);
 
         // Mutate @Version-guarded AgentTaskEntity so two concurrent reviewers racing on the same task
         // trigger Hibernate OptimisticLockingFailureException (mapped to HTTP 409) instead of silent overwrite.
@@ -300,6 +355,39 @@ public class RepairReviewService {
         taskRepo.saveAndFlush(task);
 
         return toView(savedReview);
+    }
+
+    /**
+     * F23: Strict acceptance MUST inspect the CURRENT patch and its bound VERIFICATION_REPORT directly,
+     * never letting a stale task-level `repairVerdict=VERIFIED` from V1 carry over to an unverified V2.
+     */
+    private static boolean isCurrentVersionVerified(
+            AgentTaskEntity task,
+            Optional<TaskArtifactEntity> patchOpt,
+            Optional<TaskArtifactEntity> verOpt,
+            String currentPatchSha
+    ) {
+        if (patchOpt.isPresent()) {
+            if (!patchOpt.get().isVerified() || verOpt.isEmpty() || !verOpt.get().isVerified()) {
+                return false;
+            }
+            return RepairVerdictEvaluator.validateReportEvidence(
+                    verOpt.get().getContentText(),
+                    currentPatchSha,
+                    false,
+                    task.getRegressionCommand()
+            ).valid();
+        }
+        // Empty-patch ALREADY_RESOLVED path requires verified report confirming baseline & mandatory regression
+        if (task.getRepairVerdict() != RepairVerdict.ALREADY_RESOLVED || verOpt.isEmpty() || !verOpt.get().isVerified()) {
+            return false;
+        }
+        return RepairVerdictEvaluator.validateReportEvidence(
+                verOpt.get().getContentText(),
+                null,
+                true,
+                task.getRegressionCommand()
+        ).valid();
     }
 
     private PatchSummaryView buildPatchSummary(Optional<TaskArtifactEntity> patchOpt) {

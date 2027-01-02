@@ -4,6 +4,7 @@ import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.JwtTokenService;
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.gateway.TaskBudgetTracker;
+import com.patchcraft.runtime.orchestrator.domain.SubmitTaskCommand;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskTemplateEntity;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
@@ -173,20 +174,18 @@ public class TaskTemplateController {
         }
 
         AgentTaskEntity task = orchestrationService.submitTask(
-                targetTenant,
-                repoUrl,
-                renderedProblem,
-                tokenBudget,
-                null,
-                primaryModel,
-                null,
-                req != null ? req.callbackUrl() : null,
-                idempotencyKey,
-                priority,
-                mergedTags,
-                req != null && Boolean.TRUE.equals(req.queueIfPoolFull()),
-                tpl.getDefaultMaxRetries(),
-                tpl.getDefaultTimeoutSeconds()
+                SubmitTaskCommand.builder(targetTenant, renderedProblem)
+                        .repoUrl(repoUrl)
+                        .tokenBudget(tokenBudget)
+                        .primaryModel(primaryModel)
+                        .callbackUrl(req != null ? req.callbackUrl() : null)
+                        .idempotencyKey(idempotencyKey)
+                        .priority(priority)
+                        .tags(mergedTags)
+                        .queueIfPoolFull(req != null && Boolean.TRUE.equals(req.queueIfPoolFull()))
+                        .maxRetries(tpl.getDefaultMaxRetries())
+                        .timeoutSeconds(tpl.getDefaultTimeoutSeconds())
+                        .build()
         );
         budgetTracker.setBudget(task.getTaskId(), task.getTokenBudget());
         auditLogService.record(

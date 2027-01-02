@@ -3,6 +3,7 @@ package com.patchcraft.runtime.orchestrator.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.patchcraft.runtime.orchestrator.domain.ExecutionOwnershipPolicy;
+import com.patchcraft.runtime.orchestrator.domain.RepairVerdictEvaluator;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskArtifactEntity;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
@@ -123,7 +124,8 @@ public class TaskArtifactService {
         boolean effectiveVerified = Boolean.TRUE.equals(req.verified());
         if ("PATCH".equals(normType)) {
             // F18: Identical duplicate upload (same sha256 & same baseCommit) is idempotent and preserves
-            // an already-bound verification status; any new/changed patch starts unverified and invalidates stale reports.
+            // an already-bound verification status; any new/changed patch starts unverified and invalidates stale reports,
+            // task-level repairVerdict, and prior human review state in the SAME transaction (F23).
             boolean identicalDuplicate = existingOpt.isPresent()
                     && sha256.equals(previousSha)
                     && Objects.equals(normalizedBaseCommit, previousBase);
@@ -136,12 +138,15 @@ public class TaskArtifactService {
                         rep.setVerified(false);
                         artifactRepo.save(rep);
                     });
-                    // §3.2: Patch replacement invalidates any prior review decision until reviewer inspects new version
-                    if (!"PENDING_REVIEW".equals(task.getReviewStatus())) {
-                        task.setReviewStatus("PENDING_REVIEW");
-                        task.setReviewedPatchSha256(null);
-                        taskRepo.save(task);
-                    }
+                    // F23 (§3.1): Patch replacement MUST invalidate task-level repairVerdict AND prior review status
+                    // atomically so V2 can never inherit V1's VERIFIED verdict or ACCEPTED review!
+                    task.setRepairVerdict(null);
+                    task.setVerdictReason("Patch replaced (" + shortSha(sha256) + "); pending fresh verification");
+                    task.setReviewStatus("PENDING_REVIEW");
+                    task.setReviewedPatchSha256(null);
+                    task.setReviewedBy(null);
+                    task.setReviewedAt(null);
+                    taskRepo.save(task);
                 }
             }
         } else if ("VERIFICATION_REPORT".equals(normType)) {
@@ -152,6 +157,24 @@ public class TaskArtifactService {
                 throw new IllegalArgumentException(
                         "Verification report content declares verified=false while request claimed verified=true");
             }
+
+            // F24: Validate patch_sha256 and base_commit binding REGARDLESS of verified=true/false!
+            // A late failing report from V1 MUST NEVER overwrite V2's report or clear V2's verified flag.
+            if (patchOpt.isPresent()) {
+                String storedPatchSha = patchOpt.get().getSha256Checksum();
+                if (boundSha != null && !boundSha.equalsIgnoreCase(storedPatchSha)) {
+                    throw new IllegalArgumentException(
+                            "Stale verification report patch_sha256 mismatch: expected '" + storedPatchSha
+                                    + "', got '" + boundSha + "'");
+                }
+                String patchBase = patchOpt.get().getBaseCommit();
+                if (patchBase != null && normalizedBaseCommit != null && !patchBase.equals(normalizedBaseCommit)) {
+                    throw new IllegalArgumentException(
+                            "Verification report base_commit mismatch: expected '" + patchBase
+                                    + "', got '" + normalizedBaseCommit + "'");
+                }
+            }
+
             if (effectiveVerified) {
                 if (patchOpt.isPresent()) {
                     String storedPatchSha = patchOpt.get().getSha256Checksum();
@@ -160,16 +183,28 @@ public class TaskArtifactService {
                                 "Verification report patch_sha256 mismatch: expected '" + storedPatchSha
                                         + "', got '" + boundSha + "'");
                     }
-                    String patchBase = patchOpt.get().getBaseCommit();
-                    if (patchBase != null && normalizedBaseCommit != null && !patchBase.equals(normalizedBaseCommit)) {
+                    // F25 & F26: Independently validate JSON evidence before promoting patch to verified=true
+                    RepairVerdictEvaluator.EvidenceCheckResult evidence = RepairVerdictEvaluator.validateReportEvidence(
+                            req.contentText(), storedPatchSha, false, task.getRegressionCommand()
+                    );
+                    if (!evidence.valid()) {
                         throw new IllegalArgumentException(
-                                "Verification report base_commit mismatch: expected '" + patchBase
-                                        + "', got '" + normalizedBaseCommit + "'");
+                                "Verification report evidence does not prove a valid fix: " + evidence.failureReason()
+                        );
                     }
                     TaskArtifactEntity patchEntity = patchOpt.get();
                     patchEntity.setVerified(true);
                     artifactRepo.save(patchEntity);
-                } else if (!isAlreadyResolvedReport(req.contentText())) {
+                } else if (isAlreadyResolvedReport(req.contentText())) {
+                    RepairVerdictEvaluator.EvidenceCheckResult evidence = RepairVerdictEvaluator.validateReportEvidence(
+                            req.contentText(), null, true, task.getRegressionCommand()
+                    );
+                    if (!evidence.valid()) {
+                        throw new IllegalArgumentException(
+                                "ALREADY_RESOLVED verification report evidence is incomplete: " + evidence.failureReason()
+                        );
+                    }
+                } else {
                     throw new IllegalArgumentException(
                             "Cannot mark verification report as verified before a PATCH artifact is uploaded for task " + taskId);
                 }
@@ -177,6 +212,12 @@ public class TaskArtifactService {
                 TaskArtifactEntity patchEntity = patchOpt.get();
                 patchEntity.setVerified(false);
                 artifactRepo.save(patchEntity);
+                // Explicit verification failure on current patch invalidates any prior VERIFIED task verdict
+                if (task.getRepairVerdict() == com.patchcraft.runtime.common.contract.RepairVerdict.VERIFIED) {
+                    task.setRepairVerdict(com.patchcraft.runtime.common.contract.RepairVerdict.VERIFICATION_FAILED);
+                    task.setVerdictReason("Verification report recorded failure for patch " + shortSha(patchEntity.getSha256Checksum()));
+                    taskRepo.save(task);
+                }
             }
         }
 
@@ -287,6 +328,11 @@ public class TaskArtifactService {
             case "TEST_RESULTS" -> "application/xml; charset=utf-8";
             default -> "text/plain; charset=utf-8";
         };
+    }
+
+    private static String shortSha(String sha) {
+        if (sha == null || sha.isBlank()) return "none";
+        return sha.length() > 12 ? sha.substring(0, 12) : sha;
     }
 
     private static ArtifactMetadata toMetadata(TaskArtifactEntity e) {
