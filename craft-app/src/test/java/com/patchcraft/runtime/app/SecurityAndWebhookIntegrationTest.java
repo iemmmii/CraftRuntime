@@ -2968,7 +2968,7 @@ class SecurityAndWebhookIntegrationTest {
             assertThat(cmdQ.policy().protectedPaths()).isEqualTo(cmdImm.policy().protectedPaths()).contains(".env", "secrets/");
             assertThat(cmdQ.policy().denyPatterns()).isEqualTo(cmdImm.policy().denyPatterns()).contains("curl http://evil");
 
-            // 2. P0 #3.3: Execution-Epoch Fencing rejects stale resurrected Worker with HTTP 409
+            // 2. P0 #3.3 + #2.2: Execution-Epoch & Worker-ID Fencing + Takeover lastSeqId continuity
             MvcResult claimA = mockMvc.perform(post("/internal/tasks/{id}/claim", immTaskId)
                             .param("workerId", "worker-A")
                             .header("X-Craft-Internal-Token", "craft-internal-dev-token"))
@@ -2976,32 +2976,108 @@ class SecurityAndWebhookIntegrationTest {
                     .andReturn();
             long epochA = objectMapper.readTree(claimA.getResponse().getContentAsString()).get("executionEpoch").asLong();
 
+            // Worker A writes seq_id=1 before crashing
+            mockMvc.perform(post("/internal/events")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochA))
+                            .header("X-Craft-Worker-Id", "worker-A")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "schema_version": "1.0",
+                                      "task_id": "%s",
+                                      "seq_id": 1,
+                                      "timestamp": "2027-01-02T11:59:00Z",
+                                      "event_type": "THOUGHT",
+                                      "step_count": 1,
+                                      "execution_epoch": %d,
+                                      "worker_id": "worker-A",
+                                      "payload": {"text": "worker A step 1"}
+                                    }
+                                    """.formatted(immTaskId, epochA)))
+                    .andExpect(status().isAccepted());
+
+            // Worker B takes over -> receives epochB > epochA AND lastSeqId == 1
             MvcResult claimB = mockMvc.perform(post("/internal/tasks/{id}/claim", immTaskId)
                             .param("workerId", "worker-B")
                             .header("X-Craft-Internal-Token", "craft-internal-dev-token"))
                     .andExpect(status().isOk())
                     .andReturn();
-            long epochB = objectMapper.readTree(claimB.getResponse().getContentAsString()).get("executionEpoch").asLong();
+            var claimBJson = objectMapper.readTree(claimB.getResponse().getContentAsString());
+            long epochB = claimBJson.get("executionEpoch").asLong();
+            long lastSeqAfterTakeover = claimBJson.get("lastSeqId").asLong();
             assertThat(epochB).isGreaterThan(epochA);
+            assertThat(lastSeqAfterTakeover).isEqualTo(1L);
 
-            // Stale worker A rejected on events, checkpoints AND artifacts with HTTP 409 STALE_EXECUTION_EPOCH!
+            // Stale worker A rejected on HTTP events, Redis-style JSON-only events, missing-epoch events, wrong-worker events, and artifacts!
             mockMvc.perform(post("/internal/events")
                             .header("X-Craft-Internal-Token", "craft-internal-dev-token")
                             .header("X-Craft-Execution-Epoch", String.valueOf(epochA))
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""
                                     {
-                                      "event_id": "evt_stale_a",
+                                      "schema_version": "1.0",
                                       "task_id": "%s",
-                                      "seq_id": 1,
+                                      "seq_id": 2,
                                       "timestamp": "2027-01-02T12:00:00Z",
-                                      "event_type": "THOUGHT",
-                                      "step_count": 1,
-                                      "payload": {"text": "late zombie write"}
+                                      "event_type": "TASK_FINISHED",
+                                      "step_count": 2,
+                                      "execution_epoch": %d,
+                                      "worker_id": "worker-A",
+                                      "payload": {"exit_status": "Submitted"}
+                                    }
+                                    """.formatted(immTaskId, epochA)))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("STALE_EXECUTION_EPOCH"));
+
+            // Missing epoch on a worker-claimed task MUST also be rejected (409)!
+            mockMvc.perform(post("/internal/events")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "schema_version": "1.0",
+                                      "task_id": "%s",
+                                      "seq_id": 2,
+                                      "timestamp": "2027-01-02T12:00:01Z",
+                                      "event_type": "TASK_FAILED",
+                                      "step_count": 2,
+                                      "payload": {"reason": "unscoped legacy event"}
                                     }
                                     """.formatted(immTaskId)))
                     .andExpect(status().isConflict())
                     .andExpect(jsonPath("$.error").value("STALE_EXECUTION_EPOCH"));
+
+            // Same epochB but spoofed wrong workerId MUST be rejected (409)!
+            mockMvc.perform(post("/internal/events")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-A")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "schema_version": "1.0",
+                                      "task_id": "%s",
+                                      "seq_id": 2,
+                                      "timestamp": "2027-01-02T12:00:02Z",
+                                      "event_type": "THOUGHT",
+                                      "step_count": 2,
+                                      "execution_epoch": %d,
+                                      "worker_id": "worker-A",
+                                      "payload": {"text": "wrong worker id"}
+                                    }
+                                    """.formatted(immTaskId, epochB)))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("STALE_EXECUTION_EPOCH"));
+
+            // Direct service-level Redis path with stale execution_epoch inside AgentEvent MUST throw StaleExecutionEpochException!
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> orchestrationService.ingestEvent(
+                    new com.patchcraft.runtime.common.contract.AgentEvent(
+                            "1.0", fidImm, 2L, 2, com.patchcraft.runtime.common.contract.EventType.TASK_FINISHED,
+                            Instant.now(), null, epochA, "worker-A", Map.of("exit_status", "Submitted")
+                    )
+            )).isInstanceOf(com.patchcraft.runtime.common.exception.StaleExecutionEpochException.class);
+            assertThat(orchestrationService.getTask(immTaskId).getStatus()).isEqualTo(TaskStatus.RUNNING);
 
             mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
                             .header("X-Craft-Internal-Token", "craft-internal-dev-token")
@@ -3013,12 +3089,12 @@ class SecurityAndWebhookIntegrationTest {
                     .andExpect(status().isConflict())
                     .andExpect(jsonPath("$.error").value("STALE_EXECUTION_EPOCH"));
 
-            // 3. P0 #3.5: Active worker B uploads verified patch + finishes task (recycling sandbox),
-            //    yet tenant still downloads verified patch with matching SHA-256 while other tenant gets 403!
+            // 3. P0 #3.5 + #2.4: Raw PATCH upload NEVER self-certifies verified=true; verification MUST bind to exact SHA-256!
             String patchText = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n";
             MvcResult artRes = mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
                             .header("X-Craft-Internal-Token", "craft-internal-dev-token")
                             .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-B")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content(objectMapper.writeValueAsString(Map.of(
                                     "artifactType", "PATCH",
@@ -3028,26 +3104,104 @@ class SecurityAndWebhookIntegrationTest {
                                     "baseCommit", "abc1234"
                             ))))
                     .andExpect(status().isCreated())
-                    .andExpect(jsonPath("$.verified").value(true))
+                    .andExpect(jsonPath("$.verified").value(false))
                     .andReturn();
             String expectedSha = objectMapper.readTree(artRes.getResponse().getContentAsString()).get("sha256Checksum").asText();
 
-            // Finish task so sandbox container is recycled
+            // Mismatched patch_sha256 verification report MUST fail with 400!
+            mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-B")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of(
+                                    "artifactType", "VERIFICATION_REPORT",
+                                    "filename", "verification.json",
+                                    "contentText", "{\"patch_sha256\":\"deadbeef\",\"exit_code\":0}",
+                                    "verified", true,
+                                    "baseCommit", "abc1234"
+                            ))))
+                    .andExpect(status().isBadRequest());
+
+            // Valid verification report bound to exact expectedSha promotes BOTH report & PATCH to verified=true!
+            mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-B")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of(
+                                    "artifactType", "VERIFICATION_REPORT",
+                                    "filename", "verification.json",
+                                    "contentText", "{\"patch_sha256\":\"" + expectedSha + "\",\"exit_code\":0}",
+                                    "verified", true,
+                                    "baseCommit", "abc1234",
+                                    "targetPatchSha256", expectedSha
+                            ))))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.verified").value(true));
+
+            // Replacing PATCH with a different diff automatically invalidates the old VERIFICATION_REPORT!
+            String patchTextV2 = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 3\n";
+            MvcResult artResV2 = mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-B")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of(
+                                    "artifactType", "PATCH",
+                                    "filename", "changes.patch",
+                                    "contentText", patchTextV2,
+                                    "baseCommit", "abc1234"
+                            ))))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.verified").value(false))
+                    .andReturn();
+            String expectedShaV2 = objectMapper.readTree(artResV2.getResponse().getContentAsString()).get("sha256Checksum").asText();
+            assertThat(expectedShaV2).isNotEqualTo(expectedSha);
+
+            // Confirm old VERIFICATION_REPORT is now verified=false
+            mockMvc.perform(get("/api/tasks/{id}/artifacts", immTaskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$[?(@.artifactType=='VERIFICATION_REPORT')].verified").value(org.hamcrest.Matchers.contains(false)))
+                    .andExpect(jsonPath("$[?(@.artifactType=='PATCH')].verified").value(org.hamcrest.Matchers.contains(false)));
+
+            // Re-verify patchTextV2 cleanly so final deliverable is verified
+            mockMvc.perform(post("/internal/tasks/{id}/artifacts", immTaskId)
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-B")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of(
+                                    "artifactType", "VERIFICATION_REPORT",
+                                    "filename", "verification.json",
+                                    "contentText", "{\"patch_sha256\":\"" + expectedShaV2 + "\",\"exit_code\":0}",
+                                    "verified", true,
+                                    "baseCommit", "abc1234",
+                                    "targetPatchSha256", expectedShaV2
+                            ))))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.verified").value(true));
+
+            // Finish task using Worker B's valid seq_id = lastSeqAfterTakeover + 1 = 2 so sandbox container is recycled
             mockMvc.perform(post("/internal/events")
                             .header("X-Craft-Internal-Token", "craft-internal-dev-token")
                             .header("X-Craft-Execution-Epoch", String.valueOf(epochB))
+                            .header("X-Craft-Worker-Id", "worker-B")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""
                                     {
-                                      "event_id": "evt_done_b",
+                                      "schema_version": "1.0",
                                       "task_id": "%s",
-                                      "seq_id": 1,
+                                      "seq_id": %d,
                                       "timestamp": "2027-01-02T12:01:00Z",
                                       "event_type": "TASK_FINISHED",
                                       "step_count": 2,
+                                      "execution_epoch": %d,
+                                      "worker_id": "worker-B",
                                       "payload": {"exit_status": "Submitted"}
                                     }
-                                    """.formatted(immTaskId)))
+                                    """.formatted(immTaskId, lastSeqAfterTakeover + 1, epochB)))
                     .andExpect(status().isAccepted());
 
             // Cross-tenant download denied (403)
@@ -3060,8 +3214,8 @@ class SecurityAndWebhookIntegrationTest {
                             .header(HttpHeaders.AUTHORIZATION, "Bearer " + ownerToken))
                     .andExpect(status().isOk())
                     .andReturn();
-            assertThat(dl.getResponse().getHeader("X-Craft-Artifact-Sha256")).isEqualTo(expectedSha);
-            assertThat(dl.getResponse().getContentAsString()).isEqualTo(patchText);
+            assertThat(dl.getResponse().getHeader("X-Craft-Artifact-Sha256")).isEqualTo(expectedShaV2);
+            assertThat(dl.getResponse().getContentAsString()).isEqualTo(patchTextV2);
 
             // 4. P1 #4.1: Deterministic schedule slot idempotency prevents duplicate task on crash/replay
             MvcResult sRes = mockMvc.perform(post("/api/schedules")

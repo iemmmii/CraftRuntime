@@ -19,6 +19,21 @@ public record AgentEvent(
         @JsonProperty("event_type") @NotNull EventType eventType,
         @JsonProperty("timestamp") Instant timestamp,
         @JsonProperty("trace_id") String traceId,
+        @JsonProperty("execution_epoch") Long executionEpoch,
+        @JsonProperty("worker_id") String workerId,
         @JsonProperty("payload") Map<String, Object> payload
 ) {
+    /** Backward-compatible constructor for callers omitting optional distributed fencing fields. */
+    public AgentEvent(
+            String schemaVersion,
+            String taskId,
+            long seqId,
+            int stepCount,
+            EventType eventType,
+            Instant timestamp,
+            String traceId,
+            Map<String, Object> payload
+    ) {
+        this(schemaVersion, taskId, seqId, stepCount, eventType, timestamp, traceId, null, null, payload);
+    }
 }

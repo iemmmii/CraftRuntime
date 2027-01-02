@@ -364,12 +364,14 @@ public class TaskOrchestrationService {
         return effectiveTask;
     }
 
-    public record ExecutionLease(String taskId, String workerId, long executionEpoch, String status) {}
+    public record ExecutionLease(String taskId, String workerId, long executionEpoch, String status, long lastSeqId) {}
 
     /**
      * Grants exclusive execution ownership to `workerId` by atomically advancing the task's
-     * monotonic fencing epoch (`execution_epoch + 1`). Any resurrected worker carrying an older
-     * epoch is fenced out with HTTP 409 STALE_EXECUTION_EPOCH on subsequent events/checkpoints/artifacts.
+     * monotonic fencing epoch (`execution_epoch + 1`) and returning `lastSeqId` so a taking-over
+     * worker continues strictly above prior sequence numbers without colliding on `(task_id, seq_id)`.
+     * Any resurrected worker carrying an older/missing epoch or mismatched workerId is fenced out
+     * with HTTP 409 STALE_EXECUTION_EPOCH on subsequent events, checkpoints, and artifacts.
      */
     @Transactional
     public ExecutionLease claimTaskExecution(String taskId, String workerId) {
@@ -384,21 +386,59 @@ public class TaskOrchestrationService {
         task.setExecutionEpoch(nextEpoch);
         task.setActiveWorkerId(workerId.trim().length() > 64 ? workerId.trim().substring(0, 64) : workerId.trim());
         taskRepo.saveAndFlush(task);
-        return new ExecutionLease(task.getTaskId(), task.getActiveWorkerId(), nextEpoch, task.getStatus().name());
-    }
-
-    public AgentEventEntity ingestEvent(AgentEvent event) {
-        return ingestEvent(event, null);
+        return new ExecutionLease(
+                task.getTaskId(),
+                task.getActiveWorkerId(),
+                nextEpoch,
+                task.getStatus().name(),
+                task.getLastSeqId()
+        );
     }
 
     /**
-     * Race-proof idempotent Event Sourcing ingestion with optional execution-epoch fencing.
+     * Enforces distributed worker fencing for managed tasks. Once a worker has claimed execution ownership
+     * (`activeWorkerId != null`), all subsequent events, checkpoints, and artifacts MUST supply a non-null
+     * `executionEpoch >= task.executionEpoch` and (if supplied) matching `workerId`.
      */
+    public static void enforceExecutionOwnership(AgentTaskEntity task, Long suppliedEpoch, String suppliedWorkerId) {
+        long currentEpoch = task.getExecutionEpoch();
+        String activeWorker = task.getActiveWorkerId();
+        boolean claimedByWorker = activeWorker != null && !activeWorker.isBlank();
+        if (claimedByWorker) {
+            if (suppliedEpoch == null) {
+                throw new StaleExecutionEpochException(task.getTaskId(), -1L, currentEpoch);
+            }
+            if (suppliedEpoch < currentEpoch) {
+                throw new StaleExecutionEpochException(task.getTaskId(), suppliedEpoch, currentEpoch);
+            }
+            if (suppliedEpoch == currentEpoch
+                    && suppliedWorkerId != null
+                    && !suppliedWorkerId.isBlank()
+                    && !activeWorker.equals(suppliedWorkerId.trim())) {
+                throw new StaleExecutionEpochException(task.getTaskId(), suppliedEpoch, currentEpoch);
+            }
+        } else if (suppliedEpoch != null && suppliedEpoch < currentEpoch) {
+            throw new StaleExecutionEpochException(task.getTaskId(), suppliedEpoch, currentEpoch);
+        }
+    }
+
+    public AgentEventEntity ingestEvent(AgentEvent event) {
+        return ingestEvent(event, null, null);
+    }
+
     public AgentEventEntity ingestEvent(AgentEvent event, Long suppliedEpoch) {
+        return ingestEvent(event, suppliedEpoch, null);
+    }
+
+    /**
+     * Race-proof idempotent Event Sourcing ingestion with strict execution-epoch and worker-identity fencing.
+     */
+    public AgentEventEntity ingestEvent(AgentEvent event, Long suppliedEpoch, String suppliedWorkerId) {
         final int maxAttempts = 6;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                IngestOutcome outcome = requiresNewTx.execute(status -> persistEventInTx(event, suppliedEpoch));
+                IngestOutcome outcome = requiresNewTx.execute(
+                        status -> persistEventInTx(event, suppliedEpoch, suppliedWorkerId));
                 if (outcome != null && outcome.newlyPersisted()) {
                     sseBroadcaster.broadcast(outcome.entity());
                     if (outcome.terminalStatus() != null) {
@@ -438,15 +478,17 @@ public class TaskOrchestrationService {
 
     private record IngestOutcome(AgentEventEntity entity, boolean newlyPersisted, TaskStatus terminalStatus) {}
 
-    private IngestOutcome persistEventInTx(AgentEvent event, Long suppliedEpoch) {
+    private IngestOutcome persistEventInTx(AgentEvent event, Long suppliedEpoch, String suppliedWorkerId) {
+        AgentTaskEntity task = requireTask(event.taskId());
+        Long effectiveEpoch = suppliedEpoch != null ? suppliedEpoch : event.executionEpoch();
+        String effectiveWorker = (suppliedWorkerId != null && !suppliedWorkerId.isBlank())
+                ? suppliedWorkerId
+                : event.workerId();
+        enforceExecutionOwnership(task, effectiveEpoch, effectiveWorker);
+
         Optional<AgentEventEntity> existing = eventRepo.findByTaskIdAndSeqId(event.taskId(), event.seqId());
         if (existing.isPresent()) {
             return new IngestOutcome(existing.get(), false, null);
-        }
-
-        AgentTaskEntity task = requireTask(event.taskId());
-        if (suppliedEpoch != null && suppliedEpoch < task.getExecutionEpoch()) {
-            throw new StaleExecutionEpochException(event.taskId(), suppliedEpoch, task.getExecutionEpoch());
         }
 
         AgentEventEntity entity = new AgentEventEntity();
@@ -542,15 +584,23 @@ public class TaskOrchestrationService {
 
     @Transactional
     public AgentCheckpointEntity saveCheckpointJson(String taskId, String rawCheckpointJson) {
-        return saveCheckpointJson(taskId, rawCheckpointJson, null);
+        return saveCheckpointJson(taskId, rawCheckpointJson, null, null);
     }
 
     @Transactional
     public AgentCheckpointEntity saveCheckpointJson(String taskId, String rawCheckpointJson, Long suppliedEpoch) {
+        return saveCheckpointJson(taskId, rawCheckpointJson, suppliedEpoch, null);
+    }
+
+    @Transactional
+    public AgentCheckpointEntity saveCheckpointJson(
+            String taskId,
+            String rawCheckpointJson,
+            Long suppliedEpoch,
+            String suppliedWorkerId
+    ) {
         AgentTaskEntity task = requireTask(taskId);
-        if (suppliedEpoch != null && suppliedEpoch < task.getExecutionEpoch()) {
-            throw new StaleExecutionEpochException(taskId, suppliedEpoch, task.getExecutionEpoch());
-        }
+        enforceExecutionOwnership(task, suppliedEpoch, suppliedWorkerId);
         try {
             JsonNode root = objectMapper.readTree(rawCheckpointJson);
             String checkpointId = root.path("checkpoint_id").asText();

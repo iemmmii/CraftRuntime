@@ -2,6 +2,7 @@ package com.patchcraft.runtime.orchestrator.dispatch;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.patchcraft.runtime.common.contract.AgentEvent;
+import com.patchcraft.runtime.common.exception.StaleExecutionEpochException;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -12,6 +13,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Production Redis Stream consumer ingesting AgentEvent messages published by PatchCraft Python workers
@@ -27,6 +29,7 @@ public class RedisStreamEventConsumer {
     private final String deadLetterStreamKey;
     private final String consumerGroup;
     private final String consumerName;
+    private final AtomicLong staleEpochDroppedCount = new AtomicLong(0);
 
     public RedisStreamEventConsumer(
             StringRedisTemplate redisTemplate,
@@ -55,6 +58,10 @@ public class RedisStreamEventConsumer {
         }
     }
 
+    public long getStaleEpochDroppedCount() {
+        return staleEpochDroppedCount.get();
+    }
+
     @Scheduled(fixedDelayString = "${craft.dispatch.event-poll-ms:250}")
     @SuppressWarnings("unchecked")
     public int pollBatch() {
@@ -78,6 +85,13 @@ public class RedisStreamEventConsumer {
                 orchestrationService.ingestEvent(event);
                 redisTemplate.opsForStream().acknowledge(eventStreamKey, consumerGroup, id);
                 processed++;
+            } catch (StaleExecutionEpochException staleEx) {
+                staleEpochDroppedCount.incrementAndGet();
+                log.warn(
+                        "Dropped stale-epoch Redis event {} for task {} (suppliedEpoch={}, currentEpoch={}); acknowledging without state mutation",
+                        id, staleEx.getTaskId(), staleEx.getSuppliedEpoch(), staleEx.getCurrentEpoch()
+                );
+                redisTemplate.opsForStream().acknowledge(eventStreamKey, consumerGroup, id);
             } catch (Exception ex) {
                 log.error("Failed ingesting stream event {}; routing to DLQ {}", id, deadLetterStreamKey, ex);
                 redisTemplate.opsForStream().add(StreamRecords.string(Map.of(

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.patchcraft.runtime.common.contract.AgentEvent;
 import com.patchcraft.runtime.common.contract.EventType;
+import com.patchcraft.runtime.common.exception.StaleExecutionEpochException;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -143,5 +144,45 @@ class RedisStreamEventConsumerTest {
         assertThat(processed).isZero();
         verify(streamOps, times(1)).add(any(MapRecord.class));
         verify(streamOps).acknowledge("agent:events", "craft-orchestrator", RecordId.of("1700000000009-0"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void staleExecutionEpochEventIsDroppedAndAckedWithoutDlqOrStateMutation() throws Exception {
+        AgentEvent staleFinish = new AgentEvent(
+                "1.0",
+                "task-fenced",
+                4L,
+                2,
+                EventType.TASK_FINISHED,
+                Instant.now(),
+                "trace-stale",
+                1L,
+                "worker-A",
+                Map.of("exit_status", "Submitted")
+        );
+        MapRecord<String, Object, Object> rec = StreamRecords.newRecord()
+                .in("agent:events")
+                .withId(RecordId.of("1700000000010-0"))
+                .ofMap(Map.of("payload", objectMapper.writeValueAsString(staleFinish)));
+
+        when(streamOps.read(
+                any(Consumer.class),
+                any(StreamReadOptions.class),
+                eq(StreamOffset.create("agent:events", ReadOffset.lastConsumed()))
+        )).thenReturn(List.of(rec));
+        doThrow(new StaleExecutionEpochException("task-fenced", 1L, 2L))
+                .when(orchestrationService).ingestEvent(any());
+
+        int processed = consumer.pollBatch();
+
+        assertThat(processed).isZero();
+        assertThat(consumer.getStaleEpochDroppedCount()).isEqualTo(1L);
+        ArgumentCaptor<AgentEvent> captor = ArgumentCaptor.forClass(AgentEvent.class);
+        verify(orchestrationService).ingestEvent(captor.capture());
+        assertThat(captor.getValue().executionEpoch()).isEqualTo(1L);
+        assertThat(captor.getValue().workerId()).isEqualTo("worker-A");
+        verify(streamOps, never()).add(any(MapRecord.class));
+        verify(streamOps).acknowledge("agent:events", "craft-orchestrator", RecordId.of("1700000000010-0"));
     }
 }

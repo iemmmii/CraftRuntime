@@ -1,6 +1,7 @@
 package com.patchcraft.runtime.orchestrator.service;
 
-import com.patchcraft.runtime.common.exception.StaleExecutionEpochException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskArtifactEntity;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
@@ -15,19 +16,22 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
 /**
  * Durable task deliverable storage (`changes.patch`, `verification.json`, `summary.md`, `test-results.xml`).
  * Artifacts outlive WarmSandboxPool container recycling, carry canonical SHA-256 integrity digests,
- * enforce execution-epoch fencing on upload, and are tenant-isolated on download.
+ * enforce execution-epoch and worker-identity fencing on upload, bind verification strictly to the
+ * stored patch SHA-256 (invalidating stale reports on patch replacement), and are tenant-isolated on download.
  */
 @Service
 public class TaskArtifactService {
     private static final Set<String> ALLOWED_TYPES = Set.of(
             "PATCH", "VERIFICATION_REPORT", "SUMMARY", "TEST_RESULTS"
     );
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
 
     public record UploadArtifactRequest(
             String artifactType,
@@ -35,8 +39,20 @@ public class TaskArtifactService {
             String contentType,
             String contentText,
             Boolean verified,
-            String baseCommit
-    ) {}
+            String baseCommit,
+            String targetPatchSha256
+    ) {
+        public UploadArtifactRequest(
+                String artifactType,
+                String filename,
+                String contentType,
+                String contentText,
+                Boolean verified,
+                String baseCommit
+        ) {
+            this(artifactType, filename, contentType, contentText, verified, baseCommit, null);
+        }
+    }
 
     public record ArtifactMetadata(
             String artifactId,
@@ -62,6 +78,16 @@ public class TaskArtifactService {
 
     @Transactional
     public ArtifactMetadata saveArtifact(String taskId, UploadArtifactRequest req, Long suppliedEpoch) {
+        return saveArtifact(taskId, req, suppliedEpoch, null);
+    }
+
+    @Transactional
+    public ArtifactMetadata saveArtifact(
+            String taskId,
+            UploadArtifactRequest req,
+            Long suppliedEpoch,
+            String suppliedWorkerId
+    ) {
         if (req == null || req.artifactType() == null || req.artifactType().isBlank()) {
             throw new IllegalArgumentException("artifactType is required");
         }
@@ -74,9 +100,7 @@ public class TaskArtifactService {
         }
         AgentTaskEntity task = taskRepo.findById(taskId)
                 .orElseThrow(() -> new NoSuchElementException("Task not found: " + taskId));
-        if (suppliedEpoch != null && suppliedEpoch < task.getExecutionEpoch()) {
-            throw new StaleExecutionEpochException(taskId, suppliedEpoch, task.getExecutionEpoch());
-        }
+        TaskOrchestrationService.enforceExecutionOwnership(task, suppliedEpoch, suppliedWorkerId);
 
         byte[] bytes = req.contentText().getBytes(StandardCharsets.UTF_8);
         String sha256 = computeSha256Hex(bytes);
@@ -87,7 +111,45 @@ public class TaskArtifactService {
                 ? req.contentType().trim()
                 : defaultContentType(normType);
 
-        TaskArtifactEntity entity = artifactRepo.findByTaskIdAndArtifactType(taskId, normType).orElseGet(() -> {
+        Optional<TaskArtifactEntity> existingOpt = artifactRepo.findByTaskIdAndArtifactType(taskId, normType);
+        String previousSha = existingOpt.map(TaskArtifactEntity::getSha256Checksum).orElse(null);
+
+        boolean effectiveVerified = Boolean.TRUE.equals(req.verified());
+        if ("PATCH".equals(normType)) {
+            // P0 #2.4: Raw PATCH uploads never self-certify as verified; verification must be
+            // bound explicitly via VERIFICATION_REPORT matching this exact SHA-256 digest.
+            effectiveVerified = false;
+            if (previousSha != null && !previousSha.equals(sha256)) {
+                artifactRepo.findByTaskIdAndArtifactType(taskId, "VERIFICATION_REPORT").ifPresent(rep -> {
+                    rep.setVerified(false);
+                    artifactRepo.save(rep);
+                });
+            }
+        } else if ("VERIFICATION_REPORT".equals(normType)) {
+            Optional<TaskArtifactEntity> patchOpt = artifactRepo.findByTaskIdAndArtifactType(taskId, "PATCH");
+            String boundSha = resolveBoundPatchSha(req);
+            if (effectiveVerified) {
+                if (patchOpt.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Cannot mark verification report as verified before a PATCH artifact is uploaded for task " + taskId);
+                }
+                String storedPatchSha = patchOpt.get().getSha256Checksum();
+                if (boundSha == null || !boundSha.equalsIgnoreCase(storedPatchSha)) {
+                    throw new IllegalArgumentException(
+                            "Verification report patch_sha256 mismatch: expected '" + storedPatchSha
+                                    + "', got '" + boundSha + "'");
+                }
+                TaskArtifactEntity patchEntity = patchOpt.get();
+                patchEntity.setVerified(true);
+                artifactRepo.save(patchEntity);
+            } else if (patchOpt.isPresent()) {
+                TaskArtifactEntity patchEntity = patchOpt.get();
+                patchEntity.setVerified(false);
+                artifactRepo.save(patchEntity);
+            }
+        }
+
+        TaskArtifactEntity entity = existingOpt.orElseGet(() -> {
             TaskArtifactEntity created = new TaskArtifactEntity();
             created.setArtifactId("art_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
             created.setTaskId(taskId);
@@ -101,12 +163,29 @@ public class TaskArtifactService {
         entity.setContentText(req.contentText());
         entity.setSha256Checksum(sha256);
         entity.setSizeBytes(bytes.length);
-        entity.setVerified(Boolean.TRUE.equals(req.verified()));
+        entity.setVerified(effectiveVerified);
         entity.setBaseCommit(req.baseCommit() != null && !req.baseCommit().isBlank() ? req.baseCommit().trim() : null);
         entity.setCreatedAt(Instant.now());
 
         TaskArtifactEntity saved = artifactRepo.save(entity);
         return toMetadata(saved);
+    }
+
+    private static String resolveBoundPatchSha(UploadArtifactRequest req) {
+        if (req.targetPatchSha256() != null && !req.targetPatchSha256().isBlank()) {
+            return req.targetPatchSha256().trim();
+        }
+        try {
+            JsonNode node = JSON_MAPPER.readTree(req.contentText());
+            for (String key : List.of("patch_sha256", "patchSha256", "artifact_sha256")) {
+                if (node.hasNonNull(key) && !node.get(key).asText().isBlank()) {
+                    return node.get(key).asText().trim();
+                }
+            }
+        } catch (Exception ignored) {
+            // Non-JSON body without explicit targetPatchSha256
+        }
+        return null;
     }
 
     @Transactional(readOnly = true)

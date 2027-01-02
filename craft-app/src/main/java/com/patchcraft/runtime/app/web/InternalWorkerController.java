@@ -24,6 +24,7 @@ import java.util.Map;
 @RequestMapping("/internal")
 public class InternalWorkerController {
     public static final String EXECUTION_EPOCH_HEADER = "X-Craft-Execution-Epoch";
+    public static final String WORKER_ID_HEADER = "X-Craft-Worker-Id";
 
     private final TaskOrchestrationService orchestrationService;
     private final WorkerRegistryService workerRegistryService;
@@ -43,9 +44,10 @@ public class InternalWorkerController {
     @ResponseStatus(HttpStatus.ACCEPTED)
     public AgentEventEntity ingestEvent(
             @Valid @RequestBody AgentEvent event,
-            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch
+            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch,
+            @RequestHeader(value = WORKER_ID_HEADER, required = false) String workerId
     ) {
-        return orchestrationService.ingestEvent(event, executionEpoch);
+        return orchestrationService.ingestEvent(event, executionEpoch, workerId);
     }
 
     @PostMapping(value = "/tasks/{taskId}/claim", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -61,9 +63,10 @@ public class InternalWorkerController {
     public Map<String, Object> saveCheckpoint(
             @PathVariable String taskId,
             @RequestBody String rawJson,
-            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch
+            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch,
+            @RequestHeader(value = WORKER_ID_HEADER, required = false) String workerId
     ) {
-        AgentCheckpointEntity saved = orchestrationService.saveCheckpointJson(taskId, rawJson, executionEpoch);
+        AgentCheckpointEntity saved = orchestrationService.saveCheckpointJson(taskId, rawJson, executionEpoch, workerId);
         return Map.of("checkpoint_id", saved.getCheckpointId(), "task_id", saved.getTaskId());
     }
 
@@ -72,9 +75,10 @@ public class InternalWorkerController {
     public TaskArtifactService.ArtifactMetadata uploadTaskArtifact(
             @PathVariable String taskId,
             @RequestBody TaskArtifactService.UploadArtifactRequest req,
-            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch
+            @RequestHeader(value = EXECUTION_EPOCH_HEADER, required = false) Long executionEpoch,
+            @RequestHeader(value = WORKER_ID_HEADER, required = false) String workerId
     ) {
-        return artifactService.saveArtifact(taskId, req, executionEpoch);
+        return artifactService.saveArtifact(taskId, req, executionEpoch, workerId);
     }
 
     @GetMapping(value = "/tasks/{taskId}/checkpoints", produces = MediaType.APPLICATION_JSON_VALUE)

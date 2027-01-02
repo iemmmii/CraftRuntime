@@ -1175,16 +1175,14 @@ def main() -> None:
             del_w = requests.delete(f"{base_url}/api/system/workers/e2e-worker-pod-01", timeout=5)
             assert del_w.status_code == 204
 
-            # [34/34] Flyway V15 End-to-End Demo (PROJECT_REVIEW.md Section 5):
-            # Persisted custom model/policy + Execution-Epoch Fencing (409) + Durable Patch Artifact Download & Clean Re-Verification!
-            real_patch = subprocess.run(
-                ["git", "diff", base_sha_e2e, "--", "math_utils.py"],
-                cwd=str(work),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=True,
-            ).stdout
+            # [34/34] Flyway V15 End-to-End Demo (PROJECT_REVIEW.md P0 #2.1-#2.5):
+            # Persisted model/policy + strict Execution-Epoch & Worker-ID Fencing (409) + Takeover lastSeqId +
+            # SHA-256-bound Verification Promotion + Durable Patch Artifact Download & Clean Base-Commit Re-Verification!
+            from patchcraft.environments.patch_export import export_git_patch
+
+            exp_patch = export_git_patch(work, base_ref=base_sha_e2e, include_untracked=True)
+            assert exp_patch.ok and not exp_patch.is_empty, f"export_git_patch failed: {exp_patch}"
+            real_patch = exp_patch.patch_text
             assert "a * b" in real_patch, f"Expected real fix patch from DeepSeek run, got: {real_patch!r}"
 
             # Fencing check on a dedicated active task: worker-A epoch < worker-B epoch -> 409 STALE_EXECUTION_EPOCH!
@@ -1192,7 +1190,7 @@ def main() -> None:
                 f"{base_url}/api/tasks",
                 json={
                     "tenantId": "e2e-tenant",
-                    "problemStatement": "Verify V15 persisted model & epoch fencing",
+                    "problemStatement": "Verify V15 persisted model, worker fencing & lastSeqId",
                     "tokenBudget": 20000,
                     "primaryModel": "deepseek-reasoner",
                 },
@@ -1204,20 +1202,73 @@ def main() -> None:
             c_a = requests.post(f"{base_url}/internal/tasks/{ft_id}/claim", params={"workerId": "worker-A"}, timeout=5)
             c_a.raise_for_status()
             ep_a = c_a.json()["executionEpoch"]
+            # Worker A emits seq_id=1 with valid epoch/worker_id
+            ev_a1 = requests.post(
+                f"{base_url}/internal/events",
+                headers={"X-Craft-Execution-Epoch": str(ep_a), "X-Craft-Worker-Id": "worker-A"},
+                json={
+                    "schema_version": "1.0",
+                    "task_id": ft_id,
+                    "seq_id": 1,
+                    "step_count": 1,
+                    "event_type": "THOUGHT",
+                    "timestamp": "2027-01-02T12:00:00Z",
+                    "execution_epoch": ep_a,
+                    "worker_id": "worker-A",
+                    "payload": {"content": "worker A active step"},
+                },
+                timeout=5,
+            )
+            assert ev_a1.status_code == 202
+
+            # Worker B takes over -> gets higher epoch AND lastSeqId == 1
             c_b = requests.post(f"{base_url}/internal/tasks/{ft_id}/claim", params={"workerId": "worker-B"}, timeout=5)
             c_b.raise_for_status()
             ep_b = c_b.json()["executionEpoch"]
-            assert ep_b > ep_a
+            assert ep_b > ep_a and c_b.json()["lastSeqId"] == 1
+
+            # Stale epoch A, missing epoch, AND wrong workerId with epoch B MUST ALL fail with HTTP 409!
             stale_up = requests.post(
                 f"{base_url}/internal/tasks/{ft_id}/artifacts",
-                headers={"X-Craft-Execution-Epoch": str(ep_a)},
+                headers={"X-Craft-Execution-Epoch": str(ep_a), "X-Craft-Worker-Id": "worker-A"},
                 json={"artifactType": "PATCH", "contentText": "stale diff"},
                 timeout=5,
             )
             assert stale_up.status_code == 409 and stale_up.json()["error"] == "STALE_EXECUTION_EPOCH"
+            missing_ep_ev = requests.post(
+                f"{base_url}/internal/events",
+                json={
+                    "schema_version": "1.0",
+                    "task_id": ft_id,
+                    "seq_id": 2,
+                    "step_count": 2,
+                    "event_type": "TASK_FINISHED",
+                    "timestamp": "2027-01-02T12:00:05Z",
+                    "payload": {"exit_status": "Submitted"},
+                },
+                timeout=5,
+            )
+            assert missing_ep_ev.status_code == 409 and missing_ep_ev.json()["error"] == "STALE_EXECUTION_EPOCH"
+            wrong_worker_ev = requests.post(
+                f"{base_url}/internal/events",
+                headers={"X-Craft-Execution-Epoch": str(ep_b), "X-Craft-Worker-Id": "worker-A"},
+                json={
+                    "schema_version": "1.0",
+                    "task_id": ft_id,
+                    "seq_id": 2,
+                    "step_count": 2,
+                    "event_type": "TASK_FINISHED",
+                    "timestamp": "2027-01-02T12:00:06Z",
+                    "execution_epoch": ep_b,
+                    "worker_id": "worker-A",
+                    "payload": {"exit_status": "Submitted"},
+                },
+                timeout=5,
+            )
+            assert wrong_worker_ev.status_code == 409 and wrong_worker_ev.json()["error"] == "STALE_EXECUTION_EPOCH"
             requests.post(f"{base_url}/api/tasks/{ft_id}/cancel", timeout=5).raise_for_status()
 
-            # Upload verified patch + verification report for completed primary task (sandbox already recycled!)
+            # Raw PATCH upload NEVER self-certifies verified=True; only matching VERIFICATION_REPORT promotes it!
             up_patch = requests.post(
                 f"{base_url}/internal/tasks/{task_id}/artifacts",
                 json={
@@ -1230,20 +1281,40 @@ def main() -> None:
                 timeout=5,
             )
             up_patch.raise_for_status()
+            assert up_patch.json()["verified"] is False, "Raw PATCH must NOT self-certify verified=True"
             patch_sha = up_patch.json()["sha256Checksum"]
 
-            up_ver = requests.post(
+            # Mismatched patch_sha256 verification report MUST be rejected with HTTP 400!
+            bad_ver = requests.post(
                 f"{base_url}/internal/tasks/{task_id}/artifacts",
                 json={
                     "artifactType": "VERIFICATION_REPORT",
                     "filename": "verification.json",
-                    "contentText": json.dumps({"resolved": True, "base_commit": base_sha_e2e, "command": "pytest -q"}),
+                    "contentText": json.dumps({"resolved": True, "patch_sha256": "deadbeef"}),
                     "verified": True,
                     "baseCommit": base_sha_e2e,
                 },
                 timeout=5,
             )
+            assert bad_ver.status_code == 400
+
+            # Valid verification report bound to exact patch_sha promotes BOTH report & PATCH to verified=True!
+            up_ver = requests.post(
+                f"{base_url}/internal/tasks/{task_id}/artifacts",
+                json={
+                    "artifactType": "VERIFICATION_REPORT",
+                    "filename": "verification.json",
+                    "contentText": json.dumps(
+                        {"resolved": True, "base_commit": base_sha_e2e, "patch_sha256": patch_sha, "command": "pytest -q"}
+                    ),
+                    "verified": True,
+                    "baseCommit": base_sha_e2e,
+                    "targetPatchSha256": patch_sha,
+                },
+                timeout=5,
+            )
             up_ver.raise_for_status()
+            assert up_ver.json()["verified"] is True
 
             # Download patch AFTER sandbox recycle, check SHA-256, apply in clean fresh clone & re-verify pytest!
             dl_patch = requests.get(f"{base_url}/api/tasks/{task_id}/artifacts/PATCH/download", timeout=5)
@@ -1264,14 +1335,12 @@ def main() -> None:
                     check=False,
                 )
                 assert pre_test.returncode != 0, "Expected clean base commit to fail before applying downloaded patch"
-                # Apply downloaded patch and confirm pytest PASSES cleanly!
+                # Apply downloaded patch (--binary safe) and confirm pytest PASSES cleanly!
                 apply_proc = subprocess.run(
-                    ["git", "apply", "-"],
-                    input=dl_patch.text,
+                    ["git", "apply", "--binary", "-"],
+                    input=dl_patch.content,
                     cwd=str(clean_verify),
                     capture_output=True,
-                    text=True,
-                    encoding="utf-8",
                     check=True,
                 )
                 assert apply_proc.returncode == 0
