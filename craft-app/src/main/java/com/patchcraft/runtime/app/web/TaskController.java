@@ -13,6 +13,7 @@ import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.TaskTemplateService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -34,6 +35,7 @@ public class TaskController {
     private final AuditLogService auditLogService;
     private final DrainStateManager drainStateManager;
     private final TelemetryMaintenanceService telemetryService;
+    private final TaskTemplateService templateService;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
@@ -41,7 +43,8 @@ public class TaskController {
             WebhookOutboxService outboxService,
             AuditLogService auditLogService,
             DrainStateManager drainStateManager,
-            TelemetryMaintenanceService telemetryService
+            TelemetryMaintenanceService telemetryService,
+            TaskTemplateService templateService
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
@@ -49,6 +52,7 @@ public class TaskController {
         this.auditLogService = auditLogService;
         this.drainStateManager = drainStateManager;
         this.telemetryService = telemetryService;
+        this.templateService = templateService;
     }
 
     public record SubmitTaskRequest(
@@ -417,5 +421,54 @@ public class TaskController {
     public TelemetryMaintenanceService.TaskExecutionReport taskExecutionReport(@PathVariable String taskId) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return telemetryService.buildTaskReport(taskId);
+    }
+
+    public record SaveTaskAsTemplateRequest(String name, String description, Boolean globalShared) {}
+
+    @PostMapping("/{taskId}/save-as-template")
+    @ResponseStatus(HttpStatus.CREATED)
+    public TaskTemplateService.TemplateView saveTaskAsTemplate(
+            @PathVariable String taskId,
+            @RequestBody SaveTaskAsTemplateRequest req
+    ) {
+        AgentTaskEntity task = orchestrationService.getTask(taskId);
+        TenantContext.assertTenantAccess(task.getTenantId());
+        if (req == null || req.name() == null || req.name().isBlank()) {
+            throw new IllegalArgumentException("Template name is required");
+        }
+        String targetTenant = task.getTenantId();
+        if (Boolean.TRUE.equals(req.globalShared())) {
+            TenantContext.current().ifPresent(principal -> {
+                if (!principal.isAdmin()) {
+                    throw new TenantContext.TenantAccessDeniedException("Admin role required to save global '*' templates");
+                }
+            });
+            targetTenant = TaskTemplateService.GLOBAL_TENANT;
+        }
+        List<String> tags = templateService.parseTags(task.getTagsCsv());
+        TaskTemplateService.TemplateView saved = templateService.saveTemplate(
+                new TaskTemplateService.SaveTemplateCommand(
+                        targetTenant,
+                        req.name().trim(),
+                        req.description() != null ? req.description() : ("Cloned from task " + taskId),
+                        task.getRepoUrl(),
+                        task.getProblemStatement(),
+                        task.getTokenBudget(),
+                        null,
+                        task.getPriority(),
+                        tags,
+                        task.getTimeoutSeconds(),
+                        task.getMaxRetries()
+                ),
+                TenantContext.currentActor()
+        );
+        auditLogService.record(
+                saved.tenantId(),
+                TenantContext.currentActor(),
+                "TEMPLATE_CLONED_FROM_TASK",
+                saved.templateId(),
+                Map.of("source_task_id", taskId, "name", saved.name())
+        );
+        return saved;
     }
 }

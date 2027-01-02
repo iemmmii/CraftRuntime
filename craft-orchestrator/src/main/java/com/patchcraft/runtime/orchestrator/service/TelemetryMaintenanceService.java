@@ -118,6 +118,57 @@ public class TelemetryMaintenanceService {
             int childTaskCount
     ) {}
 
+    public record TagFinOpsEntry(
+            String tag,
+            long taskCount,
+            long completedCount,
+            double successRatePct,
+            long totalTokens,
+            double totalCostUsd,
+            long avgDurationMs
+    ) {}
+
+    @Transactional(readOnly = true)
+    public List<TagFinOpsEntry> getTenantCostByTag(String tenantId) {
+        String clean = tenantId == null || tenantId.isBlank() ? "default" : tenantId.trim();
+        List<AgentTaskEntity> tasks = taskRepo.findByTenantIdOrderByCreatedAtDesc(clean);
+        record Acc(long tasks, long completed, long tokens, double cost, long durSum) {}
+        Map<String, Acc> agg = new LinkedHashMap<>();
+        for (AgentTaskEntity t : tasks) {
+            List<String> tags = (t.getTagsCsv() == null || t.getTagsCsv().isBlank())
+                    ? List.of("untagged")
+                    : java.util.Arrays.stream(t.getTagsCsv().split(","))
+                            .map(String::trim)
+                            .filter(s -> !s.isBlank())
+                            .toList();
+            if (tags.isEmpty()) tags = List.of("untagged");
+            long dur = (t.getCreatedAt() != null && t.getUpdatedAt() != null)
+                    ? Math.max(0L, Duration.between(t.getCreatedAt(), t.getUpdatedAt()).toMillis()) : 0L;
+            long comp = t.getStatus() == TaskStatus.COMPLETED ? 1L : 0L;
+            for (String tg : tags) {
+                Acc cur = agg.getOrDefault(tg, new Acc(0L, 0L, 0L, 0.0, 0L));
+                agg.put(tg, new Acc(
+                        cur.tasks() + 1L,
+                        cur.completed() + comp,
+                        cur.tokens() + t.getTokenUsed(),
+                        cur.cost() + t.getCostUsd(),
+                        cur.durSum() + dur
+                ));
+            }
+        }
+        return agg.entrySet().stream()
+                .map(e -> {
+                    Acc a = e.getValue();
+                    double succPct = a.tasks() > 0 ? Math.round(((double) a.completed() / a.tasks()) * 10_000.0) / 100.0 : 0.0;
+                    double costR = Math.round(a.cost() * 1_000_000.0) / 1_000_000.0;
+                    long avgDur = a.tasks() > 0 ? Math.round((double) a.durSum() / a.tasks()) : 0L;
+                    return new TagFinOpsEntry(e.getKey(), a.tasks(), a.completed(), succPct, a.tokens(), costR, avgDur);
+                })
+                .sorted(java.util.Comparator.comparingDouble(TagFinOpsEntry::totalCostUsd).reversed()
+                        .thenComparing(java.util.Comparator.comparingLong(TagFinOpsEntry::taskCount).reversed()))
+                .toList();
+    }
+
     @Transactional(readOnly = true)
     public TaskExecutionReport buildTaskReport(String taskId) {
         AgentTaskEntity task = taskRepo.findById(taskId)

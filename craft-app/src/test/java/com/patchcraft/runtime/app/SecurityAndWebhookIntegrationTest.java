@@ -2280,4 +2280,148 @@ class SecurityAndWebhookIntegrationTest {
             if (task2 != null) orchestrationService.cancelTask(task2);
         }
     }
+
+    @Test
+    void auditExportProducesVerifiableSha256NdjsonAndSummaryEnforcesAdminOnly() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String userToken = jwtTokenService.issueToken("tenant-aud-c32", "dev", Set.of("USER"), Duration.ofMinutes(5));
+
+        mockMvc.perform(get("/api/system/audit/summary")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/system/audit/export")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/system/audit/summary")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalRecords").value(org.hamcrest.Matchers.greaterThanOrEqualTo(0)));
+
+        MvcResult exp = mockMvc.perform(get("/api/system/audit/export")
+                        .param("limit", "50")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andReturn();
+        String body = exp.getResponse().getContentAsString();
+        String hdrSha = exp.getResponse().getHeader("X-Craft-Audit-Sha256");
+        assertThat(hdrSha).isNotNull().hasSize(64);
+        var md = java.security.MessageDigest.getInstance("SHA-256");
+        String computed = java.util.HexFormat.of().formatHex(md.digest(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertThat(hdrSha).isEqualTo(computed);
+    }
+
+    @Test
+    void tenantFinOpsByTagAndSaveTaskAsTemplateEnforceIsolationAndAggregation() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String t1Token = jwtTokenService.issueToken("tenant-tagfin", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String t2Token = jwtTokenService.issueToken("tenant-tagfin-other", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        String taskId = null;
+        String clonedTplId = null;
+        try {
+            MvcResult cr = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-tagfin", "problemStatement": "Harden SQL query", "priority": 2, "tags": ["security", "sql"]}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            taskId = objectMapper.readTree(cr.getResponse().getContentAsString()).get("taskId").asText();
+            orchestrationService.recordTokenUsage(taskId, 4000L, 0.012);
+
+            // Cross-tenant blocked -> 403
+            mockMvc.perform(get("/api/tenants/{id}/finops/by-tag", "tenant-tagfin")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(post("/api/tasks/{id}/save-as-template", taskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"name": "stolen-tpl"}
+                                    """))
+                    .andExpect(status().isForbidden());
+
+            // Owner retrieves cost-by-tag FinOps rollup
+            mockMvc.perform(get("/api/tenants/{id}/finops/by-tag", "tenant-tagfin")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$[0].totalCostUsd").value(0.012))
+                    .andExpect(jsonPath("$[0].taskCount").value(1));
+
+            // Owner clones historical task into reusable V11 Template
+            MvcResult tpl = mockMvc.perform(post("/api/tasks/{id}/save-as-template", taskId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"name": "sql-hardening-preset", "description": "Saved from prod fix"}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.name").value("sql-hardening-preset"))
+                    .andExpect(jsonPath("$.defaultPriority").value(2))
+                    .andReturn();
+            clonedTplId = objectMapper.readTree(tpl.getResponse().getContentAsString()).get("templateId").asText();
+        } finally {
+            if (taskId != null) orchestrationService.cancelTask(taskId);
+            if (clonedTplId != null) {
+                mockMvc.perform(delete("/api/templates/{id}", clonedTplId)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                        .andExpect(status().isNoContent());
+            }
+        }
+    }
+
+    @Test
+    void gatewayRoutingTableAndDryRunRoutePreviewEnforceTenantModelPolicy() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String t1Token = jwtTokenService.issueToken("tenant-route-c32", "dev", Set.of("USER"), Duration.ofMinutes(5));
+
+        try {
+            // Non-admin blocked from routing-table -> 403; Admin succeeds
+            mockMvc.perform(get("/api/system/gateway/routing-table")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(get("/api/system/gateway/routing-table")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.roleRouting.compressor").exists())
+                    .andExpect(jsonPath("$.roleRouting.executor").exists());
+
+            // Configure model allowlist restricting tenant to deepseek-chat only
+            mockMvc.perform(put("/api/system/tenants/{id}/policy", "tenant-route-c32")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"planTier": "PRO", "enabled": true, "rpmLimit": 120, "allowedModels": ["deepseek-chat"]}
+                                    """))
+                    .andExpect(status().isOk());
+
+            // Allowed route preview -> ALLOW
+            mockMvc.perform(post("/api/system/gateway/route-preview")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-route-c32", "agentRole": "executor", "requestedModel": "deepseek-chat"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decision").value("ALLOW"))
+                    .andExpect(jsonPath("$.effectiveRpmLimit").value(120));
+
+            // Disallowed custom model preview -> DENY_MODEL_POLICY
+            mockMvc.perform(post("/api/system/gateway/route-preview")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-route-c32", "agentRole": "", "requestedModel": "forbidden-xl-model"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decision").value("DENY_MODEL_POLICY"))
+                    .andExpect(jsonPath("$.modelAllowed").value(false));
+        } finally {
+            tenantPolicyService.deletePolicy("tenant-route-c32");
+        }
+    }
 }

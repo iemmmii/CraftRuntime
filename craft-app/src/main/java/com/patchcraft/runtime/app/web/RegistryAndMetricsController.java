@@ -2,7 +2,9 @@ package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.app.config.DrainStateManager;
 import com.patchcraft.runtime.app.security.TenantContext;
+import com.patchcraft.runtime.gateway.LlmGatewayProperties;
 import com.patchcraft.runtime.gateway.LlmGatewayService;
+import com.patchcraft.runtime.gateway.RoleBasedModelRouter;
 import com.patchcraft.runtime.orchestrator.entity.AuditLogEntity;
 import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
@@ -41,6 +43,8 @@ public class RegistryAndMetricsController {
     private final TenantApiKeyService apiKeyService;
     private final LlmUsageLedgerService llmUsageLedgerService;
     private final TenantQuotaAlertService quotaAlertService;
+    private final LlmGatewayProperties gatewayProperties;
+    private final RoleBasedModelRouter modelRouter;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -54,7 +58,9 @@ public class RegistryAndMetricsController {
             TelemetryMaintenanceService telemetryService,
             TenantApiKeyService apiKeyService,
             LlmUsageLedgerService llmUsageLedgerService,
-            TenantQuotaAlertService quotaAlertService
+            TenantQuotaAlertService quotaAlertService,
+            LlmGatewayProperties gatewayProperties,
+            RoleBasedModelRouter modelRouter
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -68,6 +74,8 @@ public class RegistryAndMetricsController {
         this.apiKeyService = apiKeyService;
         this.llmUsageLedgerService = llmUsageLedgerService;
         this.quotaAlertService = quotaAlertService;
+        this.gatewayProperties = gatewayProperties;
+        this.modelRouter = modelRouter;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -369,6 +377,12 @@ public class RegistryAndMetricsController {
         return llmUsageLedgerService.getTenantReport(tenantId);
     }
 
+    @GetMapping("/api/tenants/{tenantId}/finops/by-tag")
+    public List<TelemetryMaintenanceService.TagFinOpsEntry> tenantFinOpsByTag(@PathVariable String tenantId) {
+        TenantContext.assertTenantAccess(tenantId);
+        return telemetryService.getTenantCostByTag(tenantId);
+    }
+
     @GetMapping("/api/system/llm-usage")
     public LlmUsageLedgerService.FinOpsReport globalLlmUsage() {
         TenantContext.current().ifPresent(principal -> {
@@ -405,6 +419,107 @@ public class RegistryAndMetricsController {
             }
         });
         return auditLogService.search(tenantId, action, page, size);
+    }
+
+    @GetMapping("/api/system/audit/summary")
+    public AuditLogService.AuditSummary auditSummary() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect global audit summary");
+            }
+        });
+        return auditLogService.getSummary();
+    }
+
+    @GetMapping(value = "/api/system/audit/export", produces = "application/x-ndjson")
+    public org.springframework.http.ResponseEntity<String> exportAuditNdjson(
+            @RequestParam(required = false) String tenantId,
+            @RequestParam(required = false) String action,
+            @RequestParam(defaultValue = "500") int limit
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to export global audit logs");
+            }
+        });
+        AuditLogService.AuditExportBundle bundle = auditLogService.exportNdjson(tenantId, action, limit);
+        return org.springframework.http.ResponseEntity.ok()
+                .header("X-Craft-Audit-Sha256", bundle.sha256Digest())
+                .header("X-Craft-Audit-Count", String.valueOf(bundle.recordCount()))
+                .contentType(MediaType.parseMediaType("application/x-ndjson"))
+                .body(bundle.ndjsonBody());
+    }
+
+    public record GatewayRoutingTable(
+            String primaryModel,
+            String fastModel,
+            Map<String, String> roleRouting,
+            String upstreamBaseUrl,
+            boolean fallbackConfigured,
+            int defaultTenantRpm,
+            long defaultTaskTokenBudget,
+            double uncachedPromptCostPerMillion,
+            double cachedPromptCostPerMillion,
+            double completionCostPerMillion
+    ) {}
+
+    public record RoutePreviewRequest(String tenantId, String agentRole, String requestedModel) {}
+
+    public record RoutePreviewResult(
+            String tenantId,
+            String agentRole,
+            String requestedModel,
+            String routedModel,
+            boolean tenantEnabled,
+            boolean modelAllowed,
+            int effectiveRpmLimit,
+            String decision,
+            String reason
+    ) {}
+
+    @GetMapping("/api/system/gateway/routing-table")
+    public GatewayRoutingTable gatewayRoutingTable() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect gateway routing table");
+            }
+        });
+        Map<String, String> roles = new java.util.LinkedHashMap<>();
+        roles.put("planner", gatewayProperties.getPrimaryModel());
+        roles.put("executor", gatewayProperties.getPrimaryModel());
+        roles.put("compressor", gatewayProperties.getFastModel());
+        roles.put("subagent", gatewayProperties.getFastModel());
+        return new GatewayRoutingTable(
+                gatewayProperties.getPrimaryModel(),
+                gatewayProperties.getFastModel(),
+                roles,
+                gatewayProperties.getUpstreamBaseUrl(),
+                gatewayProperties.getFallbackBaseUrl() != null && !gatewayProperties.getFallbackBaseUrl().isBlank(),
+                gatewayProperties.getTenantRequestsPerMinute(),
+                gatewayProperties.getDefaultTaskTokenBudget(),
+                gatewayProperties.getUncachedPromptCostPerMillion(),
+                gatewayProperties.getCachedPromptCostPerMillion(),
+                gatewayProperties.getCompletionCostPerMillion()
+        );
+    }
+
+    @PostMapping("/api/system/gateway/route-preview")
+    public RoutePreviewResult previewGatewayRoute(@RequestBody(required = false) RoutePreviewRequest req) {
+        String tid = (req != null && req.tenantId() != null && !req.tenantId().isBlank())
+                ? req.tenantId().trim() : "default";
+        TenantContext.assertTenantAccess(tid);
+        String role = req != null ? req.agentRole() : null;
+        String reqModel = req != null ? req.requestedModel() : null;
+        String routed = modelRouter.resolveModel(role, reqModel);
+        TenantPolicyService.EffectiveTenantPolicy pol = tenantPolicyService.getEffectivePolicy(tid);
+        boolean enabled = pol.enabled();
+        boolean allowed = enabled && pol.isModelAllowed(routed);
+        String decision = !enabled ? "DENY_SUSPENDED" : (allowed ? "ALLOW" : "DENY_MODEL_POLICY");
+        String reason = !enabled
+                ? "Tenant '" + tid + "' is suspended"
+                : (allowed ? "Routed via role '" + (role != null ? role : "default") + "' to " + routed
+                        : "Model '" + routed + "' is not in tenant allowedModels policy");
+        return new RoutePreviewResult(tid, role, reqModel, routed, enabled, allowed, pol.rpmLimit(), decision, reason);
     }
 
     @GetMapping("/api/system/gateway-health")
