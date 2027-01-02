@@ -14,11 +14,13 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Enforces:
- * 1. Bearer JWT authentication on protected `/api/**` routes when `craft.security.enabled=true`
- *    (populating ThreadLocal TenantContext cleanly per request).
+ * 1. Bearer JWT / X-Craft-Api-Key / single-use SSE ticket authentication on protected `/api/**` routes
+ *    when `craft.security.enabled=true` (populating ThreadLocal TenantContext cleanly per request).
  * 2. Constant-time `X-Craft-Internal-Token` authentication on `/internal/**` worker routes
  *    when `craft.security.enabled=true`.
  */
@@ -26,20 +28,25 @@ import java.security.MessageDigest;
 public class TenantAuthFilter extends OncePerRequestFilter {
     public static final String INTERNAL_TOKEN_HEADER = "X-Craft-Internal-Token";
     public static final String API_KEY_HEADER = "X-Craft-Api-Key";
+    public static final String SSE_TICKET_PARAM = "sse_ticket";
+    private static final Pattern SSE_EVENTS_PATH = Pattern.compile("^/api/tasks/([^/]+)/events$");
 
     private final JwtTokenService jwtTokenService;
     private final TenantApiKeyService apiKeyService;
+    private final SseTicketService sseTicketService;
     private final String internalToken;
     private volatile boolean securityEnabled;
 
     public TenantAuthFilter(
             JwtTokenService jwtTokenService,
             TenantApiKeyService apiKeyService,
+            SseTicketService sseTicketService,
             @Value("${craft.security.enabled:false}") boolean securityEnabled,
             @Value("${craft.security.internal-token:craft-internal-dev-token}") String internalToken
     ) {
         this.jwtTokenService = jwtTokenService;
         this.apiKeyService = apiKeyService;
+        this.sseTicketService = sseTicketService;
         this.securityEnabled = securityEnabled;
         this.internalToken = internalToken;
     }
@@ -114,8 +121,16 @@ public class TenantAuthFilter extends OncePerRequestFilter {
 
         String auth = request.getHeader(HttpHeaders.AUTHORIZATION);
         String rawApiKey = request.getHeader(API_KEY_HEADER);
+        String rawSseTicket = request.getParameter(SSE_TICKET_PARAM);
+        Matcher sseMatcher = "GET".equalsIgnoreCase(request.getMethod()) ? SSE_EVENTS_PATH.matcher(path) : null;
+        boolean isSseEventsEndpoint = sseMatcher != null && sseMatcher.matches();
         try {
-            if (auth != null && auth.startsWith("Bearer ")) {
+            if (isSseEventsEndpoint && rawSseTicket != null && !rawSseTicket.isBlank()) {
+                String pathTaskId = sseMatcher.group(1);
+                var principal = sseTicketService.consumeTicket(rawSseTicket, pathTaskId)
+                        .orElseThrow(() -> new SecurityException("Invalid, expired, wrong-task, or already-used sse_ticket"));
+                TenantContext.set(principal);
+            } else if (auth != null && auth.startsWith("Bearer ")) {
                 String token = auth.substring("Bearer ".length()).trim();
                 TenantContext.set(jwtTokenService.verifyToken(token));
             } else if (rawApiKey != null && !rawApiKey.isBlank()) {
@@ -124,12 +139,12 @@ public class TenantAuthFilter extends OncePerRequestFilter {
                 TenantContext.set(new JwtTokenService.JwtPrincipal(
                         authed.tenantId(), "apikey:" + authed.keyId(), authed.roles(), null));
             } else if (requiresJwt) {
-                writeUnauthorized(response, "Missing Bearer JWT token or X-Craft-Api-Key");
+                writeUnauthorized(response, "Missing Bearer JWT token, X-Craft-Api-Key, or sse_ticket");
                 return;
             }
             filterChain.doFilter(request, response);
         } catch (SecurityException ex) {
-            if (requiresJwt) {
+            if (requiresJwt || (isSseEventsEndpoint && rawSseTicket != null && !rawSseTicket.isBlank())) {
                 writeUnauthorized(response, ex.getMessage());
                 return;
             }

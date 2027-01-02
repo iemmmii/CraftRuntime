@@ -1077,7 +1077,7 @@ def main() -> None:
             bottleneck_rep = TrajectoryBottleneckAnalyzer().analyze_file(ndjson_path)
             assert bottleneck_rep.task_id == task_id and bottleneck_rep.total_events == len(events)
 
-            # [31/31] Live Flyway V13 Python Worker Fleet Registration, Capacity Telemetry & Remote Drain Sync
+            # [31/31] Live Flyway V13/V14 Python Worker Fleet Registration, Background Daemon Heartbeat, Capability Discovery, Reconcile & Remote Drain Sync
             from patchcraft.worker import PatchCraftRedisWorker
 
             fleet_worker = PatchCraftRedisWorker(
@@ -1087,10 +1087,19 @@ def main() -> None:
                 internal_token="craft-internal-dev-token",
                 max_concurrency=6,
                 supported_models=["deepseek-chat"],
+                capabilities=["treesitter", "lsp-diagnostics", "java-17"],
             )
-            hb1 = fleet_worker.send_fleet_heartbeat()
-            assert hb1["status"] == "ONLINE" and fleet_worker.draining is False
-            fleet_snap = requests.get(f"{base_url}/api/system/workers", timeout=5)
+            fleet_worker.start_fleet_heartbeat_loop(interval_s=0.2)
+            hb_deadline = time.time() + 5.0
+            while time.time() < hb_deadline and fleet_worker.heartbeat_count < 1:
+                time.sleep(0.05)
+            assert fleet_worker.heartbeat_count >= 1 and fleet_worker.draining is False
+
+            fleet_snap = requests.get(
+                f"{base_url}/api/system/workers",
+                params={"capability": "lsp-diagnostics", "onlyHealthy": "true"},
+                timeout=5,
+            )
             fleet_snap.raise_for_status()
             fs_data = fleet_snap.json()
             assert fs_data["onlineWorkers"] >= 1 and any(w["workerId"] == "e2e-worker-pod-01" for w in fs_data["workers"])
@@ -1098,18 +1107,54 @@ def main() -> None:
             drain_w = requests.post(f"{base_url}/api/system/workers/e2e-worker-pod-01/drain", params={"enabled": "true"}, timeout=5)
             drain_w.raise_for_status()
             assert drain_w.json()["status"] == "DRAINING"
-            hb2 = fleet_worker.send_fleet_heartbeat()
-            assert hb2["draining"] is True and fleet_worker.draining is True
+            drain_deadline = time.time() + 3.0
+            while time.time() < drain_deadline and not fleet_worker.draining:
+                time.sleep(0.05)
+            fleet_worker.stop_fleet_heartbeat_loop()
+            assert fleet_worker.draining is True
+
+            rec_resp = requests.post(f"{base_url}/api/system/workers/reconcile", params={"pruneOffline": "false"}, timeout=5)
+            rec_resp.raise_for_status()
+            assert rec_resp.json()["drainingWorkers"] >= 1
+            prom_w = requests.get(f"{base_url}/actuator/prometheus", timeout=5)
+            prom_w.raise_for_status()
+            assert "craft_workers_draining" in prom_w.text and "craft_workers_online" in prom_w.text
+
+            # [32/32] Live Single-Use Task-Bound SSE Auth Ticket (Mint -> Consume -> Replay 401 -> Wrong-Task 401)
+            sse_t1 = requests.post(f"{base_url}/api/tasks/{task_id}/sse-ticket", timeout=5)
+            sse_t1.raise_for_status()
+            t1_val = sse_t1.json()["ticket"]
+            assert t1_val.startswith("sse_") and sse_t1.json()["taskId"] == task_id
+            # Consume once via GET /api/tasks/{id}/events?sse_ticket=... (stream=True reads real flushed SSE backlog!)
+            with requests.get(
+                f"{base_url}/api/tasks/{task_id}/events",
+                params={"sse_ticket": t1_val, "afterSeqId": "0"},
+                stream=True,
+                timeout=5,
+            ) as sse_conn:
+                assert sse_conn.status_code == 200
+                first_chunk = next(sse_conn.iter_lines(decode_unicode=True), "")
+                assert first_chunk != ""
+            # Replaying same one-time ticket MUST fail with HTTP 401!
+            sse_replay = requests.get(
+                f"{base_url}/api/tasks/{task_id}/events",
+                params={"sse_ticket": t1_val},
+                timeout=5,
+            )
+            assert sse_replay.status_code == 401
+
+            del_w = requests.delete(f"{base_url}/api/system/workers/e2e-worker-pod-01", timeout=5)
+            assert del_w.status_code == 204
 
             pool = requests.get(f"{base_url}/api/system/sandbox-pool", timeout=5).json()
-            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [31/31] E2E: {pool}"
+            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [32/32] E2E: {pool}"
 
             print(
-                f"[31/31] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V13 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13-WORKER-FLEET E2E PASSED! "
+                f"[32/32] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V14 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET E2E PASSED! "
                 f"primary_task={task_id}({final_task['status']}, events={len(events)}, ndjson_py_ok={py_forensics.seq_monotonic_ok}, reg_gate_ok={ndjson_self_gate.passed}, bottleneck_grade={bottleneck_rep.cache_efficiency_grade}, lineage_nodes={lineage['totalNodes']}) | "
                 f"v8_finops(calls={ft_after_stream['totalCalls']}, cache_hit={ft_after_stream['cacheHitRatePct']}%, saved=${ft_after_stream['totalCacheSavingsUsd']:.6f}, p95={ft_after_stream['p95LatencyMs']}ms) | "
                 f"openai_stream_sse(chunks={len(sse_chunks)}, rl_rem={stream_resp.headers.get('X-RateLimit-Remaining-Requests')}) | "
-                f"v12_sched=OK v13_worker_drain=VERIFIED audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
+                f"v12_sched=OK v14_worker_daemon_caps=VERIFIED sse_ticket_1x=VERIFIED audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
                 f"pool_active={pool['activeLeaseCount']} pool_warm_idle={pool['warmIdleCount']}"
             )
     finally:

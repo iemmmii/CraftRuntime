@@ -23,6 +23,9 @@ public class WorkerNodeEntity {
     @Column(name = "supported_models", length = 512)
     private String supportedModels;
 
+    @Column(name = "capabilities", length = 512)
+    private String capabilities;
+
     @Column(name = "max_concurrency", nullable = false)
     private int maxConcurrency = 4;
 
@@ -46,6 +49,8 @@ public class WorkerNodeEntity {
     public void setVersion(String version) { this.version = version; }
     public String getSupportedModels() { return supportedModels; }
     public void setSupportedModels(String supportedModels) { this.supportedModels = supportedModels; }
+    public String getCapabilities() { return capabilities; }
+    public void setCapabilities(String capabilities) { this.capabilities = capabilities; }
     public int getMaxConcurrency() { return maxConcurrency; }
     public void setMaxConcurrency(int maxConcurrency) { this.maxConcurrency = maxConcurrency; }
     public int getActiveTasks() { return activeTasks; }

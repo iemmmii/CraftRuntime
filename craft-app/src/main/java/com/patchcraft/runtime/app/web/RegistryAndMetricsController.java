@@ -146,14 +146,17 @@ public class RegistryAndMetricsController {
 
     @GetMapping("/api/system/workers")
     public WorkerRegistryService.WorkerFleetSnapshot workerFleet(
-            @RequestParam(defaultValue = "60") long staleAfterSeconds
+            @RequestParam(defaultValue = "60") long staleAfterSeconds,
+            @RequestParam(required = false) String capability,
+            @RequestParam(required = false) String model,
+            @RequestParam(defaultValue = "false") boolean onlyHealthy
     ) {
         TenantContext.current().ifPresent(principal -> {
             if (!principal.isAdmin()) {
                 throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect worker fleet");
             }
         });
-        return workerRegistryService.getFleetSnapshot(staleAfterSeconds);
+        return workerRegistryService.getFleetSnapshot(staleAfterSeconds, capability, model, onlyHealthy);
     }
 
     @PostMapping("/api/system/workers/{workerId}/drain")
@@ -175,6 +178,53 @@ public class RegistryAndMetricsController {
                 Map.of("draining", enabled, "status", updated.status())
         );
         return updated;
+    }
+
+    @PostMapping("/api/system/workers/reconcile")
+    public WorkerRegistryService.WorkerReconcileReport reconcileWorkerFleet(
+            @RequestParam(defaultValue = "60") long staleAfterSeconds,
+            @RequestParam(defaultValue = "180") long offlineAfterSeconds,
+            @RequestParam(defaultValue = "false") boolean pruneOffline
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to reconcile worker fleet");
+            }
+        });
+        WorkerRegistryService.WorkerReconcileReport report =
+                workerRegistryService.reconcileStaleWorkers(staleAfterSeconds, offlineAfterSeconds, pruneOffline);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "WORKER_FLEET_RECONCILED",
+                "fleet",
+                Map.of(
+                        "online", report.onlineWorkers(),
+                        "stale", report.staleWorkers(),
+                        "offline", report.offlineWorkers(),
+                        "pruned", report.prunedWorkers(),
+                        "prune_offline", pruneOffline
+                )
+        );
+        return report;
+    }
+
+    @DeleteMapping("/api/system/workers/{workerId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deregisterWorker(@PathVariable String workerId) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to deregister worker");
+            }
+        });
+        workerRegistryService.deregisterWorker(workerId);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "WORKER_DEREGISTERED",
+                workerId,
+                Map.of()
+        );
     }
 
     @GetMapping("/api/system/outbox")

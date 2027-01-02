@@ -1,6 +1,8 @@
 package com.patchcraft.runtime.app.web;
 
 import com.patchcraft.runtime.app.config.DrainStateManager;
+import com.patchcraft.runtime.app.security.JwtTokenService;
+import com.patchcraft.runtime.app.security.SseTicketService;
 import com.patchcraft.runtime.app.security.TenantContext;
 import com.patchcraft.runtime.common.contract.EventType;
 import com.patchcraft.runtime.common.contract.PolicyConfig;
@@ -36,6 +38,7 @@ public class TaskController {
     private final DrainStateManager drainStateManager;
     private final TelemetryMaintenanceService telemetryService;
     private final TaskTemplateService templateService;
+    private final SseTicketService sseTicketService;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
@@ -44,7 +47,8 @@ public class TaskController {
             AuditLogService auditLogService,
             DrainStateManager drainStateManager,
             TelemetryMaintenanceService telemetryService,
-            TaskTemplateService templateService
+            TaskTemplateService templateService,
+            SseTicketService sseTicketService
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
@@ -53,6 +57,7 @@ public class TaskController {
         this.drainStateManager = drainStateManager;
         this.telemetryService = telemetryService;
         this.templateService = templateService;
+        this.sseTicketService = sseTicketService;
     }
 
     public record SubmitTaskRequest(
@@ -211,6 +216,16 @@ public class TaskController {
     public TaskOrchestrationService.TaskLineageGraph getTaskLineage(@PathVariable String taskId) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return orchestrationService.getTaskLineage(taskId);
+    }
+
+    @PostMapping("/{taskId}/sse-ticket")
+    public SseTicketService.SseTicket issueSseTicket(@PathVariable String taskId) {
+        AgentTaskEntity task = orchestrationService.getTask(taskId);
+        TenantContext.assertTenantAccess(task.getTenantId());
+        JwtTokenService.JwtPrincipal principal = TenantContext.current()
+                .orElseGet(() -> new JwtTokenService.JwtPrincipal(
+                        task.getTenantId(), "dev-console", java.util.Set.of("USER"), null));
+        return sseTicketService.issueTicket(taskId, principal);
     }
 
     @GetMapping(value = "/{taskId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

@@ -131,7 +131,10 @@
       </div>
 
       <div class="card" style="margin-top:14px;">
-        <h3>Python Worker Fleet (V13)</h3>
+        <div class="row">
+          <h3>Python Worker Fleet (V13/V14)</h3>
+          <button class="secondary" style="margin:0; padding:3px 8px;" onclick="reconcileWorkers()">Reconcile</button>
+        </div>
         <div id="workerFleetBox" style="font-size:12px; color:var(--muted);">No registered Python workers yet.</div>
       </div>
 
@@ -346,14 +349,18 @@
       }
 
       if (workerFleet) {
-        const wRows = (workerFleet.workers || []).map(w =>
-          `<div style="padding:5px 0; border-bottom:1px solid var(--border);">` +
-          `<strong>${esc(w.workerId)}</strong> <span class="pill ${w.status === 'ONLINE' ? 'COMPLETED' : (w.status === 'DRAINING' ? 'PENDING' : 'FAILED')}">${esc(w.status)}</span> ` +
-          `<button class="secondary" style="margin:0 0 0 4px; padding:2px 7px;" onclick="toggleWorkerDrain('${esc(w.workerId)}', ${!w.draining})">${w.draining ? 'Resume' : 'Drain'}</button>` +
-          `<div style="font-size:11px; color:var(--muted);">${esc(w.hostname)} | load: ${Number(w.activeTasks)}/${Number(w.maxConcurrency)} | age: ${Number(w.secondsSinceHeartbeat)}s</div></div>`
-        ).join('');
+        const wRows = (workerFleet.workers || []).map(w => {
+          const capChips = (w.capabilities || []).map(c => `<span class="pill" style="margin:2px 3px 0 0; font-size:10px;">${esc(c)}</span>`).join('');
+          return `<div style="padding:5px 0; border-bottom:1px solid var(--border);">` +
+            `<strong>${esc(w.workerId)}</strong> <span class="pill ${w.status === 'ONLINE' ? 'COMPLETED' : (w.status === 'DRAINING' ? 'PENDING' : 'FAILED')}">${esc(w.status)}</span> ` +
+            `<button class="secondary" style="margin:0 0 0 4px; padding:2px 7px;" onclick="toggleWorkerDrain('${esc(w.workerId)}', ${!w.draining})">${w.draining ? 'Resume' : 'Drain'}</button>` +
+            `<div style="font-size:11px; color:var(--muted);">${esc(w.hostname)} | load: ${Number(w.activeTasks)}/${Number(w.maxConcurrency)} | age: ${Number(w.secondsSinceHeartbeat)}s</div>` +
+            (capChips ? `<div style="margin-top:2px;">${capChips}</div>` : '') +
+            `</div>`;
+        }).join('');
         document.getElementById('workerFleetBox').innerHTML =
           `<div>Online: <strong>${Number(workerFleet.onlineWorkers || 0)}/${Number(workerFleet.totalWorkers || 0)}</strong> | ` +
+          `Stale/Offline: <strong>${Number(workerFleet.staleWorkers || 0)}/${Number(workerFleet.offlineWorkers || 0)}</strong> | ` +
           `Capacity: <strong>${Number(workerFleet.activeTasks || 0)}/${Number(workerFleet.totalCapacity || 0)}</strong> (${Number(workerFleet.utilizationPct || 0).toFixed(1)}%)</div>` +
           (wRows || '<div style="margin-top:4px;">No registered Python workers yet.</div>');
       }
@@ -551,6 +558,11 @@
       await refreshAll();
     }
 
+    async function reconcileWorkers() {
+      await authFetch('/api/system/workers/reconcile?pruneOffline=false', { method: 'POST' });
+      await refreshAll();
+    }
+
     async function batchCancelByTag() {
       const tag = (document.getElementById('taskTagFilter')?.value || '').trim().toLowerCase();
       if (!tag) {
@@ -645,13 +657,23 @@
       }
     }
 
-    function selectTask(taskId) {
+    async function selectTask(taskId) {
       selectedTaskId = taskId;
       document.getElementById('traceTitle').textContent = `Live SSE Trace: ${taskId}`;
       document.getElementById('eventLog').innerHTML = '';
       loadCheckpoints(taskId);
       if (activeStream) activeStream.close();
-      activeStream = new EventSource(`/api/tasks/${taskId}/events`);
+      let sseUrl = `/api/tasks/${encodeURIComponent(taskId)}/events`;
+      try {
+        const ticketResp = await authFetch(`/api/tasks/${encodeURIComponent(taskId)}/sse-ticket`, { method: 'POST' });
+        if (ticketResp.ok) {
+          const tData = await ticketResp.json();
+          if (tData && tData.ticket) {
+            sseUrl += `?sse_ticket=${encodeURIComponent(tData.ticket)}`;
+          }
+        }
+      } catch (_) {}
+      activeStream = new EventSource(sseUrl);
       document.getElementById('sseStatus').textContent = 'CONNECTED';
       const types = ['TASK_STARTED','THOUGHT','TOOL_CALL','TOOL_RESULT','OUTPUT_EXTERNALIZED','CONTEXT_COMPACTED','DOOM_LOOP_DETECTED','SUBAGENT_STARTED','SUBAGENT_FINISHED','APPROVAL_REQUIRED','CHECKPOINT_SAVED','TASK_FINISHED','TASK_FAILED'];
       for (const t of types) {

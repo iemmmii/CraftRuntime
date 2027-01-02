@@ -19,6 +19,7 @@ import com.patchcraft.runtime.orchestrator.service.LlmUsageLedgerService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TelemetryMaintenanceService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
+import com.patchcraft.runtime.orchestrator.service.WorkerRegistryService;
 import com.patchcraft.runtime.sandbox.WarmSandboxPool;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -65,6 +66,7 @@ class SecurityAndWebhookIntegrationTest {
     @Autowired WebhookOutboxService outboxService;
     @Autowired LlmGatewayProperties llmGatewayProperties;
     @Autowired WarmSandboxPool sandboxPool;
+    @Autowired WorkerRegistryService workerRegistryService;
 
     @AfterEach
     void tearDown() {
@@ -72,6 +74,7 @@ class SecurityAndWebhookIntegrationTest {
         drainStateManager.setDraining(false);
         orchestrationService.setClock(Clock.systemUTC());
         telemetryService.setClock(Clock.systemUTC());
+        workerRegistryService.setClock(Clock.systemUTC());
     }
 
     @Test
@@ -2533,13 +2536,169 @@ class SecurityAndWebhookIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
 
-        // 4. Web Console v3.4 serves RBAC auth bar (JWT / API Key) & Python Worker Fleet panel
+        // 4. Web Console v3.5 serves RBAC auth bar (JWT / API Key), SSE tickets & Python Worker Fleet panel
         MvcResult html = mockMvc.perform(get("/index.html"))
                 .andExpect(status().isOk())
                 .andReturn();
         assertThat(html.getResponse().getContentAsString())
                 .contains("authFetch")
                 .contains("authSecret")
-                .contains("Python Worker Fleet (V13)");
+                .contains("/sse-ticket")
+                .contains("reconcileWorkers")
+                .contains("Python Worker Fleet");
+    }
+
+    @Test
+    void singleUseSseAuthTicketEnforcesTaskBindingSingleUseAndTenantIsolation() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String tokenA = jwtTokenService.issueToken("tenant-sse-a", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String tokenB = jwtTokenService.issueToken("tenant-sse-b", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        String taskA = null;
+        String taskB = null;
+        try {
+            MvcResult rA = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-sse-a", "problemStatement": "Task A for SSE ticket", "tokenBudget": 5000}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            taskA = objectMapper.readTree(rA.getResponse().getContentAsString()).get("taskId").asText();
+
+            MvcResult rB = mockMvc.perform(post("/api/tasks")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-sse-b", "problemStatement": "Task B for SSE ticket", "tokenBudget": 5000}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            taskB = objectMapper.readTree(rB.getResponse().getContentAsString()).get("taskId").asText();
+
+            // 1. Unauthenticated SSE fails with 401
+            mockMvc.perform(get("/api/tasks/{id}/events", taskA))
+                    .andExpect(status().isUnauthorized());
+
+            // 2. Cross-tenant ticket mint fails with 403
+            mockMvc.perform(post("/api/tasks/{id}/sse-ticket", taskA)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenB))
+                    .andExpect(status().isForbidden());
+
+            // 3. Owner mints one-time ticket -> authenticates EventSource without headers!
+            MvcResult tRes = mockMvc.perform(post("/api/tasks/{id}/sse-ticket", taskA)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.taskId").value(taskA))
+                    .andReturn();
+            String ticket1 = objectMapper.readTree(tRes.getResponse().getContentAsString()).get("ticket").asText();
+            assertThat(ticket1).startsWith("sse_");
+
+            mockMvc.perform(get("/api/tasks/{id}/events", taskA)
+                            .param("sse_ticket", ticket1))
+                    .andExpect(status().isOk());
+
+            // 4. Replaying same ticket is rejected (strict single-use -> 401)
+            mockMvc.perform(get("/api/tasks/{id}/events", taskA)
+                            .param("sse_ticket", ticket1))
+                    .andExpect(status().isUnauthorized());
+
+            // 5. Ticket minted for Task A cannot be used on Task B (strict path binding -> 401)
+            MvcResult tRes2 = mockMvc.perform(post("/api/tasks/{id}/sse-ticket", taskA)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokenA))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            String ticket2 = objectMapper.readTree(tRes2.getResponse().getContentAsString()).get("ticket").asText();
+
+            mockMvc.perform(get("/api/tasks/{id}/events", taskB)
+                            .param("sse_ticket", ticket2))
+                    .andExpect(status().isUnauthorized());
+        } finally {
+            if (taskA != null) orchestrationService.cancelTask(taskA);
+            if (taskB != null) orchestrationService.cancelTask(taskB);
+        }
+    }
+
+    @Test
+    void flywayV14WorkerCapabilitiesStaleReconciliationAndDeregisterWorkEndToEnd() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        Instant t0 = Instant.parse("2027-01-02T12:00:00Z");
+        workerRegistryService.setClock(Clock.fixed(t0, ZoneOffset.UTC));
+
+        // Register two specialized workers at t0
+        mockMvc.perform(post("/internal/workers/heartbeat")
+                        .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "workerId": "worker-java-v14",
+                                  "hostname": "pod-java",
+                                  "version": "0.1.0",
+                                  "supportedModels": ["deepseek-chat"],
+                                  "capabilities": ["treesitter", "java-17", "lsp-diagnostics"],
+                                  "maxConcurrency": 4,
+                                  "activeTasks": 1
+                                }
+                                """))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/internal/workers/heartbeat")
+                        .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "workerId": "worker-zombie-v14",
+                                  "hostname": "pod-zombie",
+                                  "version": "0.1.0",
+                                  "supportedModels": ["deepseek-reasoner"],
+                                  "capabilities": ["python-3.13"],
+                                  "maxConcurrency": 2,
+                                  "activeTasks": 2
+                                }
+                                """))
+                .andExpect(status().isOk());
+
+        // Capability + healthy filter returns only worker-java-v14
+        mockMvc.perform(get("/api/system/workers")
+                        .param("capability", "java-17")
+                        .param("onlyHealthy", "true")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalWorkers").value(1))
+                .andExpect(jsonPath("$.workers[0].workerId").value("worker-java-v14"))
+                .andExpect(jsonPath("$.workers[0].capabilities[1]").value("java-17"));
+
+        // Advance clock by 4 minutes; only worker-java-v14 heartbeats -> worker-zombie-v14 becomes OFFLINE
+        workerRegistryService.setClock(Clock.fixed(t0.plusSeconds(240), ZoneOffset.UTC));
+        mockMvc.perform(post("/internal/workers/heartbeat")
+                        .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"workerId": "worker-java-v14", "hostname": "pod-java", "maxConcurrency": 4, "activeTasks": 0}
+                                """))
+                .andExpect(status().isOk());
+
+        // Reconcile with pruneOffline=true reaps worker-zombie-v14 and writes V4 audit
+        mockMvc.perform(post("/api/system/workers/reconcile")
+                        .param("staleAfterSeconds", "60")
+                        .param("offlineAfterSeconds", "180")
+                        .param("pruneOffline", "true")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.prunedWorkers").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                .andExpect(jsonPath("$.prunedWorkerIds", org.hamcrest.Matchers.hasItem("worker-zombie-v14")));
+
+        // Admin manually deregisters worker-java-v14 -> 204 + audit log
+        mockMvc.perform(delete("/api/system/workers/{id}", "worker-java-v14")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(get("/api/system/audit")
+                        .param("action", "WORKER_DEREGISTERED")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
     }
 }
