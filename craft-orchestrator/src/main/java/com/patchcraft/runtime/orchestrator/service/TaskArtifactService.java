@@ -136,6 +136,12 @@ public class TaskArtifactService {
                         rep.setVerified(false);
                         artifactRepo.save(rep);
                     });
+                    // §3.2: Patch replacement invalidates any prior review decision until reviewer inspects new version
+                    if (!"PENDING_REVIEW".equals(task.getReviewStatus())) {
+                        task.setReviewStatus("PENDING_REVIEW");
+                        task.setReviewedPatchSha256(null);
+                        taskRepo.save(task);
+                    }
                 }
             }
         } else if ("VERIFICATION_REPORT".equals(normType)) {

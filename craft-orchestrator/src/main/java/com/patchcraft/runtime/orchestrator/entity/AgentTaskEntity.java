@@ -116,6 +116,18 @@ public class AgentTaskEntity {
     @Column(name = "verdict_reason", length = 512)
     private String verdictReason;
 
+    @Column(name = "review_status", nullable = false, length = 32)
+    private String reviewStatus = "PENDING_REVIEW";
+
+    @Column(name = "reviewed_patch_sha256", length = 64)
+    private String reviewedPatchSha256;
+
+    @Column(name = "reviewed_by", length = 128)
+    private String reviewedBy;
+
+    @Column(name = "reviewed_at")
+    private Instant reviewedAt;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -200,6 +212,14 @@ public class AgentTaskEntity {
     public void setRepairVerdict(RepairVerdict repairVerdict) { this.repairVerdict = repairVerdict; }
     public String getVerdictReason() { return verdictReason; }
     public void setVerdictReason(String verdictReason) { this.verdictReason = verdictReason; }
+    public String getReviewStatus() { return reviewStatus; }
+    public void setReviewStatus(String reviewStatus) { this.reviewStatus = reviewStatus; }
+    public String getReviewedPatchSha256() { return reviewedPatchSha256; }
+    public void setReviewedPatchSha256(String reviewedPatchSha256) { this.reviewedPatchSha256 = reviewedPatchSha256; }
+    public String getReviewedBy() { return reviewedBy; }
+    public void setReviewedBy(String reviewedBy) { this.reviewedBy = reviewedBy; }
+    public Instant getReviewedAt() { return reviewedAt; }
+    public void setReviewedAt(Instant reviewedAt) { this.reviewedAt = reviewedAt; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

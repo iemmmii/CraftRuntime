@@ -399,13 +399,17 @@
         const vBadge = t.repairVerdict
           ? ` <span class="pill ${t.repairVerdict === 'VERIFIED' || t.repairVerdict === 'ALREADY_RESOLVED' ? 'COMPLETED' : (t.repairVerdict === 'SUBMITTED_UNVERIFIED' || t.repairVerdict === 'NO_CHANGES' ? 'PENDING' : 'FAILED')}">${esc(t.repairVerdict)}</span>`
           : '';
+        const rBadge = (t.reviewStatus && t.reviewStatus !== 'PENDING_REVIEW')
+          ? ` <span class="pill ${t.reviewStatus === 'ACCEPTED' ? 'COMPLETED' : 'PENDING'}">REVIEW:${esc(t.reviewStatus)}</span>`
+          : '';
         const vInfo = t.verdictReason ? `<div style="font-size:11px; color:var(--muted);">Verdict: ${esc(t.verdictReason)}${t.baseCommit ? ` | base: <code>${esc(t.baseCommit.slice(0, 10))}</code>` : ''}</div>` : '';
         return `<div style="padding:8px 0; border-bottom:1px solid var(--border); cursor:pointer;" onclick="selectTask('${esc(t.taskId)}')">` +
-          `<div><strong>${esc(t.taskId)}</strong> <span class="pill ${esc(t.status)}">${esc(t.status)}</span>${vBadge}` +
+          `<div><strong>${esc(t.taskId)}</strong> <span class="pill ${esc(t.status)}">${esc(t.status)}</span>${vBadge}${rBadge}` +
           ` <span class="pill" style="background:${prio <= 2 ? 'var(--err)' : '#334155'};">P${prio}</span>${tagHtml}` +
           (active ? ` <button class="reject" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); cancelTask('${esc(t.taskId)}')">Cancel</button>` : '') +
           (retryable ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); retryTask('${esc(t.taskId)}')">Retry</button>` : '') +
           ` <button class="secondary" style="margin:0 0 0 4px; padding:2px 7px; font-size:11px;" onclick="event.stopPropagation(); saveTaskAsTemplate('${esc(t.taskId)}')">Save Tpl</button>` +
+          ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/result" target="_blank" onclick="event.stopPropagation();">Result</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/report" target="_blank" onclick="event.stopPropagation();">Report</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/bundle" target="_blank" onclick="event.stopPropagation();">Bundle</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/lineage" target="_blank" onclick="event.stopPropagation();">Lineage</a>` +

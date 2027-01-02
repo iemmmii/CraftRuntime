@@ -14,6 +14,7 @@ import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
+import com.patchcraft.runtime.orchestrator.service.RepairReviewService;
 import com.patchcraft.runtime.orchestrator.service.TaskArtifactService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
 import com.patchcraft.runtime.orchestrator.service.TaskTemplateService;
@@ -41,6 +42,7 @@ public class TaskController {
     private final TaskTemplateService templateService;
     private final SseTicketService sseTicketService;
     private final TaskArtifactService artifactService;
+    private final RepairReviewService repairReviewService;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
@@ -51,7 +53,8 @@ public class TaskController {
             TelemetryMaintenanceService telemetryService,
             TaskTemplateService templateService,
             SseTicketService sseTicketService,
-            TaskArtifactService artifactService
+            TaskArtifactService artifactService,
+            RepairReviewService repairReviewService
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
@@ -62,6 +65,7 @@ public class TaskController {
         this.templateService = templateService;
         this.sseTicketService = sseTicketService;
         this.artifactService = artifactService;
+        this.repairReviewService = repairReviewService;
     }
 
     public record SubmitTaskRequest(
@@ -470,6 +474,62 @@ public class TaskController {
     public TelemetryMaintenanceService.TaskExecutionReport taskExecutionReport(@PathVariable String taskId) {
         TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
         return telemetryService.buildTaskReport(taskId);
+    }
+
+    /**
+     * Unified repair result details view combining task verdict, parsed diff files/churn,
+     * pre/post verification evidence, uncovered risk disclosures, and review history (PROJECT_REVIEW §3.2).
+     */
+    @GetMapping("/{taskId}/result")
+    public RepairReviewService.RepairResultDetailsView getRepairResultDetails(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return repairReviewService.getRepairResultDetails(taskId);
+    }
+
+    public record SubmitReviewRequest(
+            @NotBlank String decision,
+            String expectedPatchSha256,
+            String comment,
+            Boolean allowUnverifiedOverride
+    ) {}
+
+    /**
+     * Version-pinned, idempotent, optimistic-locked human review decision on a repair deliverable (§3.2).
+     */
+    @PostMapping("/{taskId}/review")
+    @ResponseStatus(HttpStatus.CREATED)
+    public RepairReviewService.ReviewEntryView submitRepairReview(
+            @PathVariable String taskId,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @Valid @RequestBody SubmitReviewRequest req
+    ) {
+        AgentTaskEntity task = orchestrationService.getTask(taskId);
+        TenantContext.assertTenantAccess(task.getTenantId());
+        String reviewer = TenantContext.currentActor();
+        RepairReviewService.ReviewEntryView saved = repairReviewService.submitReviewDecision(
+                taskId,
+                new RepairReviewService.SubmitReviewCommand(
+                        req.decision(),
+                        req.expectedPatchSha256(),
+                        req.comment(),
+                        req.allowUnverifiedOverride()
+                ),
+                reviewer,
+                idempotencyKey
+        );
+        auditLogService.record(
+                task.getTenantId(),
+                reviewer,
+                "REPAIR_REVIEW_DECIDED",
+                taskId,
+                Map.of(
+                        "review_id", saved.reviewId(),
+                        "decision", saved.decision(),
+                        "patch_sha256", saved.patchSha256(),
+                        "unverified_override", saved.unverifiedOverride()
+                )
+        );
+        return saved;
     }
 
     public record SaveTaskAsTemplateRequest(String name, String description, Boolean globalShared) {}

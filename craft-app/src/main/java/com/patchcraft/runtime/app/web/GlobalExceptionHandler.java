@@ -56,6 +56,25 @@ public class GlobalExceptionHandler {
         ));
     }
 
+    @ExceptionHandler(RepairReviewConflictException.class)
+    public ResponseEntity<Map<String, Object>> handleReviewConflict(RepairReviewConflictException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "error", ex.getErrorCode(),
+                "message", ex.getMessage(),
+                "task_id", ex.getTaskId(),
+                "expected_patch_sha256", ex.getExpectedPatchSha256() != null ? ex.getExpectedPatchSha256() : "",
+                "current_patch_sha256", ex.getCurrentPatchSha256() != null ? ex.getCurrentPatchSha256() : ""
+        ));
+    }
+
+    @ExceptionHandler(org.springframework.dao.OptimisticLockingFailureException.class)
+    public ResponseEntity<Map<String, Object>> handleOptimisticLock(org.springframework.dao.OptimisticLockingFailureException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "error", "CONCURRENT_MODIFICATION_CONFLICT",
+                "message", "Concurrent modification detected; refresh the latest resource version and retry."
+        ));
+    }
+
     @ExceptionHandler(SandboxPoolExhaustedException.class)
     public ResponseEntity<Map<String, Object>> handlePoolExhausted(SandboxPoolExhaustedException ex) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(

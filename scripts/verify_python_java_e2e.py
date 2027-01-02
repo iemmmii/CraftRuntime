@@ -1418,15 +1418,51 @@ def main() -> None:
             assert st_final["repairVerdict"] == "NO_CHANGES" or st_final["repairVerdict"] == "VERIFICATION_FAILED"
             assert st_final["containerId"] is None
 
+            # [36/36] Flyway V17 Unified Repair Result Details & Version-Pinned Human Review Workflow!
+            res_view = requests.get(f"{base_url}/api/tasks/{task_id}/result", timeout=5)
+            res_view.raise_for_status()
+            rv_data = res_view.json()
+            assert rv_data["patch"]["sha256Checksum"] == patch_sha
+            assert rv_data["patch"]["verified"] is True
+            assert "math_utils.py" in rv_data["patch"]["changedFiles"]
+            assert rv_data["reviewStatus"] == "PENDING_REVIEW"
+
+            # Stale patch SHA-256 rejected with HTTP 409 PATCH_VERSION_MISMATCH
+            stale_rev = requests.post(
+                f"{base_url}/api/tasks/{task_id}/review",
+                json={"decision": "ACCEPTED", "expectedPatchSha256": "stale0000"},
+                timeout=5,
+            )
+            assert stale_rev.status_code == 409 and stale_rev.json()["error"] == "PATCH_VERSION_MISMATCH"
+
+            # Valid idempotent review acceptance succeeds (201) and duplicate Idempotency-Key returns same reviewId!
+            acc1 = requests.post(
+                f"{base_url}/api/tasks/{task_id}/review",
+                headers={"Idempotency-Key": f"e2e-rev-{task_id}"},
+                json={"decision": "ACCEPTED", "expectedPatchSha256": patch_sha, "comment": "E2E verified patch"},
+                timeout=5,
+            )
+            acc1.raise_for_status()
+            acc2 = requests.post(
+                f"{base_url}/api/tasks/{task_id}/review",
+                headers={"Idempotency-Key": f"e2e-rev-{task_id}"},
+                json={"decision": "ACCEPTED", "expectedPatchSha256": patch_sha, "comment": "E2E verified patch"},
+                timeout=5,
+            )
+            acc2.raise_for_status()
+            assert acc1.json()["reviewId"] == acc2.json()["reviewId"]
+            rv_after = requests.get(f"{base_url}/api/tasks/{task_id}/result", timeout=5).json()
+            assert rv_after["reviewStatus"] == "ACCEPTED" and len(rv_after["reviewHistory"]) == 1
+
             pool = requests.get(f"{base_url}/api/system/sandbox-pool", timeout=5).json()
-            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [35/35] E2E: {pool}"
+            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [36/36] E2E: {pool}"
 
             print(
-                f"[35/35] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V16 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET + WORKER-PLACEMENT + OUTBOX-HOST-CB + V15-FENCING-AND-PATCH-REVERIFY + V16-REPAIR-VERDICT-AND-F18 E2E PASSED! "
+                f"[36/36] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V17 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET + WORKER-PLACEMENT + OUTBOX-HOST-CB + V15-FENCING-AND-PATCH-REVERIFY + V16-REPAIR-VERDICT-AND-F18 + V17-REPAIR-REVIEW E2E PASSED! "
                 f"primary_task={task_id}({final_task['status']}, events={len(events)}, ndjson_py_ok={py_forensics.seq_monotonic_ok}, reg_gate_ok={ndjson_self_gate.passed}, bottleneck_grade={bottleneck_rep.cache_efficiency_grade}, lineage_nodes={lineage['totalNodes']}) | "
                 f"v8_finops(calls={ft_after_stream['totalCalls']}, cache_hit={ft_after_stream['cacheHitRatePct']}%, saved=${ft_after_stream['totalCacheSavingsUsd']:.6f}, p95={ft_after_stream['p95LatencyMs']}ms) | "
                 f"openai_stream_sse(chunks={len(sse_chunks)}, rl_rem={stream_resp.headers.get('X-RateLimit-Remaining-Requests')}) | "
-                f"v12_sched=OK v14_worker_placement=VERIFIED outbox_host_cb=VERIFIED sse_ticket_1x=VERIFIED v15_epoch_fencing=409 v15_patch_dl_reverify=PASS v16_strict_verdict={st_final['repairVerdict']} v16_f18_dup_verified=True v16_future_hb=409 audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
+                f"v12_sched=OK v14_worker_placement=VERIFIED outbox_host_cb=VERIFIED sse_ticket_1x=VERIFIED v15_epoch_fencing=409 v15_patch_dl_reverify=PASS v16_strict_verdict={st_final['repairVerdict']} v16_f18_dup_verified=True v16_future_hb=409 v17_review=ACCEPTED(stale=409) audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
                 f"pool_active={pool['activeLeaseCount']} pool_warm_idle={pool['warmIdleCount']}"
             )
     finally:

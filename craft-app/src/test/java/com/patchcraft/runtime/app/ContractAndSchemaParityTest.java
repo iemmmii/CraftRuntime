@@ -80,7 +80,8 @@ class ContractAndSchemaParityTest {
                 "db/migration/V13__worker_registry.sql",
                 "db/migration/V14__worker_capabilities.sql",
                 "db/migration/V15__task_config_fencing_and_artifacts.sql",
-                "db/migration/V16__repair_verdict_and_base_commit.sql"
+                "db/migration/V16__repair_verdict_and_base_commit.sql",
+                "db/migration/V17__repair_review.sql"
         }) {
             String sql = new ClassPathResource(migration).getContentAsString(StandardCharsets.UTF_8);
             assertThat(forbiddenNonMySqlType.matcher(sql).find())
