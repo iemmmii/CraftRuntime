@@ -383,6 +383,22 @@ public class RegistryAndMetricsController {
         return telemetryService.getTenantCostByTag(tenantId);
     }
 
+    @GetMapping("/api/tenants/{tenantId}/sla-scorecard")
+    public TelemetryMaintenanceService.SlaScorecard tenantSlaScorecard(@PathVariable String tenantId) {
+        TenantContext.assertTenantAccess(tenantId);
+        return telemetryService.buildSlaScorecard(tenantId);
+    }
+
+    @GetMapping("/api/system/sla-scorecard")
+    public TelemetryMaintenanceService.SlaScorecard clusterSlaScorecard() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect cluster SLA scorecard");
+            }
+        });
+        return telemetryService.buildSlaScorecard(null);
+    }
+
     @GetMapping("/api/system/llm-usage")
     public LlmUsageLedgerService.FinOpsReport globalLlmUsage() {
         TenantContext.current().ifPresent(principal -> {

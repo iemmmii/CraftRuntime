@@ -169,6 +169,115 @@ public class TelemetryMaintenanceService {
                 .toList();
     }
 
+    public record SlaScorecard(
+            String scope,
+            long totalTasks,
+            long terminalTasks,
+            long completedTasks,
+            long failedTasks,
+            long timeoutFailures,
+            long autoRetriedTasks,
+            double completionRatePct,
+            double timeoutRatePct,
+            long avgDurationMs,
+            long p95DurationMs,
+            double outboxSuccessRatePct,
+            double llmCacheHitPct,
+            String slaGrade
+    ) {}
+
+    @Transactional(readOnly = true)
+    public SlaScorecard buildSlaScorecard(String tenantIdOrNull) {
+        String scope = (tenantIdOrNull == null || tenantIdOrNull.isBlank()) ? "cluster" : tenantIdOrNull.trim();
+        List<AgentTaskEntity> tasks = "cluster".equals(scope)
+                ? taskRepo.findAll()
+                : taskRepo.findByTenantIdOrderByCreatedAtDesc(scope);
+
+        long completed = 0L;
+        long failed = 0L;
+        long cancelled = 0L;
+        long timeouts = 0L;
+        long autoRetried = 0L;
+        List<Long> durations = new java.util.ArrayList<>();
+        List<String> taskIds = new java.util.ArrayList<>(tasks.size());
+        for (AgentTaskEntity t : tasks) {
+            taskIds.add(t.getTaskId());
+            if (t.getRetryCount() > 0) autoRetried++;
+            if (t.getStatus() == TaskStatus.COMPLETED) completed++;
+            else if (t.getStatus() == TaskStatus.FAILED) {
+                failed++;
+                if ("WATCHDOG_STALE_TASK_TIMEOUT".equals(t.getFailureReason())) timeouts++;
+            } else if (t.getStatus() == TaskStatus.CANCELLED) cancelled++;
+            if (t.getStatus().isTerminal() && t.getCreatedAt() != null && t.getUpdatedAt() != null) {
+                durations.add(Math.max(0L, Duration.between(t.getCreatedAt(), t.getUpdatedAt()).toMillis()));
+            }
+        }
+        long terminal = completed + failed + cancelled;
+        long decided = completed + failed;
+        double compPct = decided > 0 ? Math.round(((double) completed / decided) * 10_000.0) / 100.0 : 100.0;
+        double toPct = decided > 0 ? Math.round(((double) timeouts / decided) * 10_000.0) / 100.0 : 0.0;
+
+        long avgDur = 0L;
+        long p95Dur = 0L;
+        if (!durations.isEmpty()) {
+            java.util.Collections.sort(durations);
+            long sum = 0L;
+            for (long d : durations) sum += d;
+            avgDur = Math.round((double) sum / durations.size());
+            int idx95 = Math.min(durations.size() - 1, (int) Math.ceil(durations.size() * 0.95) - 1);
+            p95Dur = durations.get(Math.max(0, idx95));
+        }
+
+        List<WebhookOutboxEntity> outboxRows = "cluster".equals(scope)
+                ? outboxRepo.findAll()
+                : (taskIds.isEmpty() ? List.of() : outboxRepo.findTop50ByTaskIdInOrderByCreatedAtDesc(taskIds));
+        long obDeliv = outboxRows.stream().filter(o -> o.getStatus() == WebhookOutboxStatus.DELIVERED).count();
+        long obDead = outboxRows.stream().filter(o -> o.getStatus() == WebhookOutboxStatus.DEAD_LETTER).count();
+        double obRate = (obDeliv + obDead) > 0
+                ? Math.round(((double) obDeliv / (obDeliv + obDead)) * 10_000.0) / 100.0
+                : 100.0;
+
+        List<LlmUsageLedgerEntity> ledger = "cluster".equals(scope)
+                ? llmLedgerRepo.findAll()
+                : llmLedgerRepo.findByTenantIdOrderByCreatedAtDesc(scope);
+        long pTok = 0L;
+        long cTok = 0L;
+        for (LlmUsageLedgerEntity row : ledger) {
+            pTok += Math.max(0L, row.getPromptTokens());
+            cTok += Math.max(0L, row.getCachedTokens());
+        }
+        double cachePct = pTok > 0 ? Math.round(((double) cTok / pTok) * 10_000.0) / 100.0 : 0.0;
+
+        String grade;
+        if (decided == 0 && obDeliv + obDead == 0) {
+            grade = "N/A";
+        } else {
+            double score = compPct * 0.65 + obRate * 0.25 + (100.0 - toPct) * 0.10;
+            if (score >= 90.0) grade = "A";
+            else if (score >= 80.0) grade = "B";
+            else if (score >= 65.0) grade = "C";
+            else if (score >= 50.0) grade = "D";
+            else grade = "F";
+        }
+
+        return new SlaScorecard(
+                scope,
+                tasks.size(),
+                terminal,
+                completed,
+                failed,
+                timeouts,
+                autoRetried,
+                compPct,
+                toPct,
+                avgDur,
+                p95Dur,
+                obRate,
+                cachePct,
+                grade
+        );
+    }
+
     @Transactional(readOnly = true)
     public TaskExecutionReport buildTaskReport(String taskId) {
         AgentTaskEntity task = taskRepo.findById(taskId)

@@ -2424,4 +2424,53 @@ class SecurityAndWebhookIntegrationTest {
             tenantPolicyService.deletePolicy("tenant-route-c32");
         }
     }
+
+    @Test
+    void slaScorecardComputesGradeEnforcesIsolationAndConsoleV33ServesSchedulesAndSaveTemplate() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String t1Token = jwtTokenService.issueToken("tenant-sla-card", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String t2Token = jwtTokenService.issueToken("tenant-sla-other", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        String taskId = null;
+        try {
+            taskId = orchestrationService.submitTask("tenant-sla-card", "local://r", "SLA task", 30_000L, null, null, null, null).getTaskId();
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "e_sla_done", taskId, 1L, 1, EventType.TASK_FINISHED, Instant.now(), null, Map.of("exit_status", "Submitted")
+            ));
+
+            // Cross-tenant & non-admin cluster SLA blocked -> 403
+            mockMvc.perform(get("/api/tenants/{id}/sla-scorecard", "tenant-sla-card")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(get("/api/system/sla-scorecard")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isForbidden());
+
+            // Owner receives Grade A SLA scorecard (100% completion, 0% timeout)
+            mockMvc.perform(get("/api/tenants/{id}/sla-scorecard", "tenant-sla-card")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.completedTasks").value(1))
+                    .andExpect(jsonPath("$.completionRatePct").value(100.0))
+                    .andExpect(jsonPath("$.slaGrade").value("A"));
+
+            // Admin receives cluster-wide SLA scorecard
+            mockMvc.perform(get("/api/system/sla-scorecard")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.scope").value("cluster"));
+
+            // Web Console v3.3 exposes Recurring Schedules (V12) & Save Template controls
+            MvcResult html = mockMvc.perform(get("/index.html"))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            assertThat(html.getResponse().getContentAsString())
+                    .contains("Recurring Task Schedules (V12)")
+                    .contains("saveTaskAsTemplate")
+                    .contains("/api/system/sla-scorecard");
+        } finally {
+            if (taskId != null) orchestrationService.cancelTask(taskId);
+        }
+    }
 }

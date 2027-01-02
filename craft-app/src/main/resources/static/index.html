@@ -114,6 +114,11 @@
       </div>
 
       <div class="card" style="margin-top:14px;">
+        <h3>Recurring Task Schedules (V12)</h3>
+        <div id="scheduleList" style="font-size:12px; color:var(--muted);">No recurring schedules configured.</div>
+      </div>
+
+      <div class="card" style="margin-top:14px;">
         <h3>Pending HITL Approvals</h3>
         <div id="approvals">No pending approvals.</div>
       </div>
@@ -207,7 +212,7 @@
         ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}${tagVal ? '&tag=' + encodeURIComponent(tagVal) : ''}${sortPrio ? '&sortByPriority=true' : ''}`
         : '/api/tasks';
 
-      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth, llmFinOps, queueStatus, sysAlerts, templates] = await Promise.all([
+      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth, llmFinOps, queueStatus, sysAlerts, templates, schedules, slaCard] = await Promise.all([
         fetch('/api/system/sandbox-pool').then(r => r.json()),
         fetch(taskUrl).then(r => r.json()),
         fetch('/api/approvals/pending').then(r => r.json()),
@@ -221,7 +226,9 @@
         fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/llm-usage`).then(r => r.ok ? r.json() : null).catch(() => null),
         fetch('/api/system/queue').then(r => r.ok ? r.json() : null).catch(() => null),
         fetch('/api/system/alerts').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch(`/api/templates?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => [])
+        fetch(`/api/templates?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => []),
+        fetch(`/api/schedules?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => []),
+        fetch('/api/system/sla-scorecard').then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
       const drainDetail = healthResp?.components?.craftRuntime?.details?.draining;
       if (typeof drainDetail === 'boolean') {
@@ -248,13 +255,24 @@
           (queuedRows || '<div style="margin-top:4px;">Waiting queue is empty.</div>');
       }
 
-      if (sysAlerts) {
-        const st = esc(sysAlerts.overallStatus || 'OK');
+      if (sysAlerts || slaCard) {
+        const st = esc(sysAlerts?.overallStatus || 'OK');
         const pillCls = st === 'OK' ? 'COMPLETED' : (st === 'WARNING' || st === 'INFO' ? 'PENDING' : 'FAILED');
+        const slaTxt = slaCard ? ` | SLA Grade: <span class="pill COMPLETED">${esc(slaCard.slaGrade)}</span> (${Number(slaCard.completionRatePct || 0).toFixed(0)}%)` : '';
         document.getElementById('alertsBanner').innerHTML =
-          `Cluster Alerts: <span class="pill ${pillCls}">${st}</span> ` +
-          `| Alerting Tenants: <strong>${Number(sysAlerts.tenantsWithAlerts || 0)}/${Number(sysAlerts.tenantsEvaluated || 0)}</strong> ` +
-          `| DLQ: <strong>${Number(sysAlerts.deadLetterWebhooks || 0)}</strong>`;
+          `Cluster Alerts: <span class="pill ${pillCls}">${st}</span>${slaTxt} ` +
+          `| Alerting Tenants: <strong>${Number(sysAlerts?.tenantsWithAlerts || 0)}/${Number(sysAlerts?.tenantsEvaluated || 0)}</strong> ` +
+          `| DLQ: <strong>${Number(sysAlerts?.deadLetterWebhooks || 0)}</strong>`;
+      }
+
+      if (Array.isArray(schedules)) {
+        document.getElementById('scheduleList').innerHTML = schedules.map(sc =>
+          `<div style="padding:6px 0; border-bottom:1px solid var(--border);">` +
+          `<strong>${esc(sc.name)}</strong> <span class="pill ${sc.enabled ? 'COMPLETED' : 'FAILED'}">${sc.enabled ? 'ACTIVE' : 'PAUSED'}</span> ` +
+          `<button class="secondary" style="margin:0 0 0 4px; padding:2px 7px;" onclick="triggerSchedule('${esc(sc.scheduleId)}')">Trigger</button>` +
+          `<button class="secondary" style="margin:0 0 0 4px; padding:2px 7px;" onclick="toggleSchedule('${esc(sc.scheduleId)}', ${!sc.enabled})">${sc.enabled ? 'Pause' : 'Resume'}</button>` +
+          `<div style="font-size:11px; color:var(--muted);">every ${Number(sc.intervalSeconds || 0)}s | runs: ${Number(sc.runCount || 0)} | last: ${esc(sc.lastTaskId || '-')}</div></div>`
+        ).join('') || 'No recurring schedules configured.';
       }
 
       if (Array.isArray(templates)) {
@@ -302,7 +320,8 @@
           ` <span class="pill" style="background:${prio <= 2 ? 'var(--err)' : '#334155'};">P${prio}</span>${tagHtml}` +
           (active ? ` <button class="reject" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); cancelTask('${esc(t.taskId)}')">Cancel</button>` : '') +
           (retryable ? ` <button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="event.stopPropagation(); retryTask('${esc(t.taskId)}')">Retry</button>` : '') +
-          ` <a class="nav-link" style="margin:0 0 0 6px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/report" target="_blank" onclick="event.stopPropagation();">Report</a>` +
+          ` <button class="secondary" style="margin:0 0 0 4px; padding:2px 7px; font-size:11px;" onclick="event.stopPropagation(); saveTaskAsTemplate('${esc(t.taskId)}')">Save Tpl</button>` +
+          ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/report" target="_blank" onclick="event.stopPropagation();">Report</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/bundle" target="_blank" onclick="event.stopPropagation();">Bundle</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/lineage" target="_blank" onclick="event.stopPropagation();">Lineage</a>` +
           ` <a class="nav-link" style="margin:0 0 0 4px; font-size:11px;" href="/api/tasks/${encodeURIComponent(t.taskId)}/events/export" target="_blank" onclick="event.stopPropagation();">NDJSON</a>` +
@@ -426,6 +445,31 @@
       } else {
         alert('Template launch failed: ' + await resp.text());
       }
+    }
+
+    async function saveTaskAsTemplate(taskId) {
+      const name = prompt('Save task as reusable V11 Template — enter template name:', `tpl-${taskId}`);
+      if (!name) return;
+      const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/save-as-template`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name })
+      });
+      if (resp.ok) {
+        await refreshAll();
+      } else {
+        alert('Save as template failed: ' + await resp.text());
+      }
+    }
+
+    async function triggerSchedule(scheduleId) {
+      await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/trigger`, { method: 'POST' });
+      await refreshAll();
+    }
+
+    async function toggleSchedule(scheduleId, enabled) {
+      await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/toggle?enabled=${enabled}`, { method: 'PATCH' });
+      await refreshAll();
     }
 
     async function batchCancelByTag() {
