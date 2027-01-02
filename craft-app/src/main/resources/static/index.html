@@ -53,6 +53,18 @@
     </div>
   </div>
 
+  <div class="card" style="margin-top:12px; padding:10px 14px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    <strong style="font-size:12px;">Console Auth (RBAC):</strong>
+    <select id="authMode" style="background:#090f1d; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 8px; font-size:12px;">
+      <option value="bearer">Bearer JWT</option>
+      <option value="apikey">X-Craft-Api-Key</option>
+    </select>
+    <input id="authSecret" type="password" placeholder="Paste JWT or ck_... API key (optional in dev mode)" style="margin-top:0; width:300px;" />
+    <button class="secondary" style="margin-top:0;" onclick="applyConsoleAuth()">Apply Auth</button>
+    <button class="secondary" style="margin-top:0;" onclick="clearConsoleAuth()">Sign Out</button>
+    <span class="pill" id="authStatusPill">OPEN / DEV</span>
+  </div>
+
   <div class="grid">
     <div>
       <div class="card">
@@ -116,6 +128,11 @@
       <div class="card" style="margin-top:14px;">
         <h3>Recurring Task Schedules (V12)</h3>
         <div id="scheduleList" style="font-size:12px; color:var(--muted);">No recurring schedules configured.</div>
+      </div>
+
+      <div class="card" style="margin-top:14px;">
+        <h3>Python Worker Fleet (V13)</h3>
+        <div id="workerFleetBox" style="font-size:12px; color:var(--muted);">No registered Python workers yet.</div>
       </div>
 
       <div class="card" style="margin-top:14px;">
@@ -193,6 +210,48 @@
     let activeStream = null;
     let selectedTaskId = null;
 
+    function getAuthHeaders(extra = {}) {
+      const headers = { ...extra };
+      const mode = sessionStorage.getItem('craft_auth_mode') || 'bearer';
+      const secret = sessionStorage.getItem('craft_auth_secret') || '';
+      if (secret) {
+        if (mode === 'apikey') headers['X-Craft-Api-Key'] = secret;
+        else headers['Authorization'] = `Bearer ${secret}`;
+      }
+      return headers;
+    }
+
+    function authFetch(url, opts = {}) {
+      return fetch(url, { ...opts, headers: getAuthHeaders(opts.headers || {}) });
+    }
+
+    function syncAuthBadge() {
+      const mode = sessionStorage.getItem('craft_auth_mode') || 'bearer';
+      const secret = sessionStorage.getItem('craft_auth_secret') || '';
+      const pill = document.getElementById('authStatusPill');
+      if (pill) {
+        pill.textContent = secret ? (mode === 'apikey' ? 'API-KEY AUTH' : 'JWT AUTH') : 'OPEN / DEV';
+        pill.className = secret ? 'pill COMPLETED' : 'pill';
+      }
+    }
+
+    function applyConsoleAuth() {
+      const mode = document.getElementById('authMode')?.value || 'bearer';
+      const secret = (document.getElementById('authSecret')?.value || '').trim();
+      sessionStorage.setItem('craft_auth_mode', mode);
+      sessionStorage.setItem('craft_auth_secret', secret);
+      syncAuthBadge();
+      refreshAll();
+    }
+
+    function clearConsoleAuth() {
+      sessionStorage.removeItem('craft_auth_secret');
+      const inp = document.getElementById('authSecret');
+      if (inp) inp.value = '';
+      syncAuthBadge();
+      refreshAll();
+    }
+
     function esc(v) {
       return String(v ?? '')
         .replace(/&/g, '&amp;')
@@ -212,23 +271,25 @@
         ? `/api/tasks/search?size=30${statusVal ? '&status=' + encodeURIComponent(statusVal) : ''}${qVal ? '&q=' + encodeURIComponent(qVal) : ''}${tagVal ? '&tag=' + encodeURIComponent(tagVal) : ''}${sortPrio ? '&sortByPriority=true' : ''}`
         : '/api/tasks';
 
-      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth, llmFinOps, queueStatus, sysAlerts, templates, schedules, slaCard] = await Promise.all([
-        fetch('/api/system/sandbox-pool').then(r => r.json()),
-        fetch(taskUrl).then(r => r.json()),
-        fetch('/api/approvals/pending').then(r => r.json()),
-        fetch('/api/registry/mcp').then(r => r.json()),
-        fetch('/api/system/outbox').then(r => r.ok ? r.json() : []),
-        fetch('/api/system/analytics').then(r => r.ok ? r.json() : null),
-        fetch('/api/system/audit?size=8').then(r => r.ok ? r.json() : { content: [] }),
+      syncAuthBadge();
+      const [pool, tasksResp, approvals, mcps, outbox, analytics, auditPage, healthResp, tenantUsage, gwHealth, llmFinOps, queueStatus, sysAlerts, templates, schedules, slaCard, workerFleet] = await Promise.all([
+        authFetch('/api/system/sandbox-pool').then(r => r.ok ? r.json() : { warmIdleCount: 0, activeLeaseCount: 0, maxTotal: 0, warmPoolHits: 0, coldStarts: 0, totalReaped: 0 }),
+        authFetch(taskUrl).then(r => r.ok ? r.json() : []),
+        authFetch('/api/approvals/pending').then(r => r.ok ? r.json() : []),
+        authFetch('/api/registry/mcp').then(r => r.ok ? r.json() : []),
+        authFetch('/api/system/outbox').then(r => r.ok ? r.json() : []),
+        authFetch('/api/system/analytics').then(r => r.ok ? r.json() : null),
+        authFetch('/api/system/audit?size=8').then(r => r.ok ? r.json() : { content: [] }),
         fetch('/actuator/health').then(r => r.json()).catch(() => null),
-        fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/usage`).then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('/api/system/gateway-health').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch(`/api/tenants/${encodeURIComponent(activeTenant)}/llm-usage`).then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('/api/system/queue').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('/api/system/alerts').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch(`/api/templates?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => []),
-        fetch(`/api/schedules?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => []),
-        fetch('/api/system/sla-scorecard').then(r => r.ok ? r.json() : null).catch(() => null)
+        authFetch(`/api/tenants/${encodeURIComponent(activeTenant)}/usage`).then(r => r.ok ? r.json() : null).catch(() => null),
+        authFetch('/api/system/gateway-health').then(r => r.ok ? r.json() : null).catch(() => null),
+        authFetch(`/api/tenants/${encodeURIComponent(activeTenant)}/llm-usage`).then(r => r.ok ? r.json() : null).catch(() => null),
+        authFetch('/api/system/queue').then(r => r.ok ? r.json() : null).catch(() => null),
+        authFetch('/api/system/alerts').then(r => r.ok ? r.json() : null).catch(() => null),
+        authFetch(`/api/templates?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => []),
+        authFetch(`/api/schedules?tenantId=${encodeURIComponent(activeTenant)}`).then(r => r.ok ? r.json() : []).catch(() => []),
+        authFetch('/api/system/sla-scorecard').then(r => r.ok ? r.json() : null).catch(() => null),
+        authFetch('/api/system/workers').then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
       const drainDetail = healthResp?.components?.craftRuntime?.details?.draining;
       if (typeof drainDetail === 'boolean') {
@@ -282,6 +343,19 @@
           `<button class="secondary" style="margin:0 0 0 6px; padding:2px 8px;" onclick="launchTemplate('${esc(tpl.templateId)}', '${esc((tpl.requiredVariables || []).join(','))}')">Launch</button>` +
           `<div style="font-size:11px; color:var(--muted);">P${Number(tpl.defaultPriority || 5)} | vars: ${esc((tpl.requiredVariables || []).join(', ') || 'none')}</div></div>`
         ).join('') || 'No task templates saved.';
+      }
+
+      if (workerFleet) {
+        const wRows = (workerFleet.workers || []).map(w =>
+          `<div style="padding:5px 0; border-bottom:1px solid var(--border);">` +
+          `<strong>${esc(w.workerId)}</strong> <span class="pill ${w.status === 'ONLINE' ? 'COMPLETED' : (w.status === 'DRAINING' ? 'PENDING' : 'FAILED')}">${esc(w.status)}</span> ` +
+          `<button class="secondary" style="margin:0 0 0 4px; padding:2px 7px;" onclick="toggleWorkerDrain('${esc(w.workerId)}', ${!w.draining})">${w.draining ? 'Resume' : 'Drain'}</button>` +
+          `<div style="font-size:11px; color:var(--muted);">${esc(w.hostname)} | load: ${Number(w.activeTasks)}/${Number(w.maxConcurrency)} | age: ${Number(w.secondsSinceHeartbeat)}s</div></div>`
+        ).join('');
+        document.getElementById('workerFleetBox').innerHTML =
+          `<div>Online: <strong>${Number(workerFleet.onlineWorkers || 0)}/${Number(workerFleet.totalWorkers || 0)}</strong> | ` +
+          `Capacity: <strong>${Number(workerFleet.activeTasks || 0)}/${Number(workerFleet.totalCapacity || 0)}</strong> (${Number(workerFleet.utilizationPct || 0).toFixed(1)}%)</div>` +
+          (wRows || '<div style="margin-top:4px;">No registered Python workers yet.</div>');
       }
 
       if (tenantUsage || gwHealth || llmFinOps) {
@@ -362,24 +436,24 @@
     }
 
     async function cancelTask(taskId) {
-      await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
+      await authFetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
       await refreshAll();
     }
 
     async function retryTask(taskId) {
-      const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const resp = await authFetch(`/api/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const retried = await resp.json();
       await refreshAll();
       if (retried.taskId) selectTask(retried.taskId);
     }
 
     async function promoteQueue() {
-      await fetch('/api/system/queue/promote', { method: 'POST' });
+      await authFetch('/api/system/queue/promote', { method: 'POST' });
       await refreshAll();
     }
 
     async function replayAllDeadLetters() {
-      await fetch('/api/system/outbox/replay-all-dead-letters?limit=50', { method: 'POST' });
+      await authFetch('/api/system/outbox/replay-all-dead-letters?limit=50', { method: 'POST' });
       await refreshAll();
     }
 
@@ -392,7 +466,7 @@
       }
       if (activeStream) activeStream.close();
       document.getElementById('sseStatus').textContent = `FILTER: ${evType}`;
-      const rows = await fetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/events/history?afterSeqId=0&eventType=${encodeURIComponent(evType)}`).then(r => r.ok ? r.json() : []);
+      const rows = await authFetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/events/history?afterSeqId=0&eventType=${encodeURIComponent(evType)}`).then(r => r.ok ? r.json() : []);
       const log = document.getElementById('eventLog');
       log.innerHTML = '';
       for (const r of rows) {
@@ -404,13 +478,13 @@
     }
 
     async function triggerSweep() {
-      await fetch('/api/system/watchdog/sweep', { method: 'POST' });
+      await authFetch('/api/system/watchdog/sweep', { method: 'POST' });
       await refreshAll();
     }
 
     let isDraining = false;
     async function toggleDrain() {
-      const resp = await fetch(`/api/system/drain?enabled=${!isDraining}`, { method: 'POST' });
+      const resp = await authFetch(`/api/system/drain?enabled=${!isDraining}`, { method: 'POST' });
       if (resp.ok) {
         const data = await resp.json();
         isDraining = Boolean(data.draining);
@@ -421,7 +495,7 @@
     }
 
     async function replayOutbox(outboxId) {
-      await fetch(`/api/system/outbox/${outboxId}/replay`, { method: 'POST' });
+      await authFetch(`/api/system/outbox/${outboxId}/replay`, { method: 'POST' });
       await refreshAll();
     }
 
@@ -433,7 +507,7 @@
         vars[k] = val;
       }
       const activeTenant = (document.getElementById('tenantId')?.value || 'demo-tenant').trim() || 'demo-tenant';
-      const resp = await fetch(`/api/templates/${encodeURIComponent(templateId)}/launch`, {
+      const resp = await authFetch(`/api/templates/${encodeURIComponent(templateId)}/launch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tenantId: activeTenant, variables: vars })
@@ -450,7 +524,7 @@
     async function saveTaskAsTemplate(taskId) {
       const name = prompt('Save task as reusable V11 Template — enter template name:', `tpl-${taskId}`);
       if (!name) return;
-      const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/save-as-template`, {
+      const resp = await authFetch(`/api/tasks/${encodeURIComponent(taskId)}/save-as-template`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name })
@@ -463,12 +537,17 @@
     }
 
     async function triggerSchedule(scheduleId) {
-      await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/trigger`, { method: 'POST' });
+      await authFetch(`/api/schedules/${encodeURIComponent(scheduleId)}/trigger`, { method: 'POST' });
       await refreshAll();
     }
 
     async function toggleSchedule(scheduleId, enabled) {
-      await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/toggle?enabled=${enabled}`, { method: 'PATCH' });
+      await authFetch(`/api/schedules/${encodeURIComponent(scheduleId)}/toggle?enabled=${enabled}`, { method: 'PATCH' });
+      await refreshAll();
+    }
+
+    async function toggleWorkerDrain(workerId, enabled) {
+      await authFetch(`/api/system/workers/${encodeURIComponent(workerId)}/drain?enabled=${enabled}`, { method: 'POST' });
       await refreshAll();
     }
 
@@ -478,7 +557,7 @@
         alert('Enter an exact tag (e.g. prod) in the Tag filter box first.');
         return;
       }
-      await fetch('/api/tasks/batch-cancel', {
+      await authFetch('/api/tasks/batch-cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tag })
@@ -492,7 +571,7 @@
       const maxRetriesVal = Number(document.getElementById('maxRetries')?.value || 0);
       const timeoutVal = Number(document.getElementById('timeoutSeconds')?.value || 1800);
       const queueFlag = Boolean(document.getElementById('queueIfPoolFull')?.checked);
-      const resp = await fetch('/api/tasks', {
+      const resp = await authFetch('/api/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -520,7 +599,7 @@
 
     async function decide(approvalId, approved) {
       const cmdInput = document.getElementById(`cmd_${approvalId}`);
-      await fetch(`/api/approvals/${approvalId}/decision`, {
+      await authFetch(`/api/approvals/${approvalId}/decision`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -537,7 +616,7 @@
     async function forkCheckpoint(taskId, checkpointId) {
       const instr = prompt('Optional override instruction for Time-Travel fork (leave blank to reuse original):', '');
       if (instr === null) return;
-      const resp = await fetch(`/api/tasks/${taskId}/fork`, {
+      const resp = await authFetch(`/api/tasks/${taskId}/fork`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ checkpointId, overrideInstruction: instr })
@@ -550,7 +629,7 @@
     async function loadCheckpoints(taskId) {
       const bar = document.getElementById('checkpointBar');
       try {
-        const ckpts = await fetch(`/api/tasks/${taskId}/checkpoints`).then(r => r.ok ? r.json() : []);
+        const ckpts = await authFetch(`/api/tasks/${taskId}/checkpoints`).then(r => r.ok ? r.json() : []);
         if (!ckpts.length) {
           bar.innerHTML = `No persisted checkpoints yet for <strong>${esc(taskId)}</strong>.`;
           return;

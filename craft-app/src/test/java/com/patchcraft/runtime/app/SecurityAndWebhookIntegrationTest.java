@@ -2473,4 +2473,73 @@ class SecurityAndWebhookIntegrationTest {
             if (taskId != null) orchestrationService.cancelTask(taskId);
         }
     }
+
+    @Test
+    void flywayV13WorkerFleetHeartbeatDrainAndConsoleV34AuthWorkEndToEnd() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String userToken = jwtTokenService.issueToken("tenant-wf-c34", "dev", Set.of("USER"), Duration.ofMinutes(5));
+
+        // 1. Internal worker heartbeat requires X-Craft-Internal-Token when security is enabled
+        mockMvc.perform(post("/internal/workers/heartbeat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"workerId": "worker-pod-c34", "hostname": "pod-1", "maxConcurrency": 8, "activeTasks": 2}
+                                """))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post("/internal/workers/heartbeat")
+                        .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"workerId": "worker-pod-c34", "hostname": "pod-1", "version": "0.1.0", "supportedModels": ["deepseek-chat"], "maxConcurrency": 8, "activeTasks": 2}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ONLINE"))
+                .andExpect(jsonPath("$.draining").value(false));
+
+        // 2. Non-admin cannot inspect /api/system/workers -> 403; Admin sees live fleet capacity (2/8 = 25%)
+        mockMvc.perform(get("/api/system/workers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/system/workers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.onlineWorkers").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                .andExpect(jsonPath("$.workers[0].workerId").value("worker-pod-c34"));
+
+        // 3. Admin drains worker -> next worker heartbeat receives draining=true + V4 audit recorded!
+        mockMvc.perform(post("/api/system/workers/{id}/drain", "worker-pod-c34")
+                        .param("enabled", "true")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.draining").value(true))
+                .andExpect(jsonPath("$.status").value("DRAINING"));
+
+        mockMvc.perform(post("/internal/workers/heartbeat")
+                        .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"workerId": "worker-pod-c34", "hostname": "pod-1", "maxConcurrency": 8, "activeTasks": 0}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.draining").value(true))
+                .andExpect(jsonPath("$.status").value("DRAINING"));
+
+        mockMvc.perform(get("/api/system/audit")
+                        .param("action", "WORKER_DRAIN_CHANGED")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+
+        // 4. Web Console v3.4 serves RBAC auth bar (JWT / API Key) & Python Worker Fleet panel
+        MvcResult html = mockMvc.perform(get("/index.html"))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(html.getResponse().getContentAsString())
+                .contains("authFetch")
+                .contains("authSecret")
+                .contains("Python Worker Fleet (V13)");
+    }
 }

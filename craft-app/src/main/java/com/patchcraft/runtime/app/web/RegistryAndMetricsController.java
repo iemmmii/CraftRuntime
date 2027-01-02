@@ -17,6 +17,7 @@ import com.patchcraft.runtime.orchestrator.service.TenantApiKeyService;
 import com.patchcraft.runtime.orchestrator.service.TenantPolicyService;
 import com.patchcraft.runtime.orchestrator.service.TenantQuotaAlertService;
 import com.patchcraft.runtime.orchestrator.service.TenantUsageSnapshot;
+import com.patchcraft.runtime.orchestrator.service.WorkerRegistryService;
 import com.patchcraft.runtime.registry.McpRegistryEntity;
 import com.patchcraft.runtime.registry.McpRegistryService;
 import com.patchcraft.runtime.sandbox.SandboxPoolMetrics;
@@ -45,6 +46,7 @@ public class RegistryAndMetricsController {
     private final TenantQuotaAlertService quotaAlertService;
     private final LlmGatewayProperties gatewayProperties;
     private final RoleBasedModelRouter modelRouter;
+    private final WorkerRegistryService workerRegistryService;
 
     public RegistryAndMetricsController(
             McpRegistryService registryService,
@@ -60,7 +62,8 @@ public class RegistryAndMetricsController {
             LlmUsageLedgerService llmUsageLedgerService,
             TenantQuotaAlertService quotaAlertService,
             LlmGatewayProperties gatewayProperties,
-            RoleBasedModelRouter modelRouter
+            RoleBasedModelRouter modelRouter,
+            WorkerRegistryService workerRegistryService
     ) {
         this.registryService = registryService;
         this.sandboxPool = sandboxPool;
@@ -76,6 +79,7 @@ public class RegistryAndMetricsController {
         this.quotaAlertService = quotaAlertService;
         this.gatewayProperties = gatewayProperties;
         this.modelRouter = modelRouter;
+        this.workerRegistryService = workerRegistryService;
     }
 
     @PostMapping(value = "/api/registry/mcp", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -138,6 +142,39 @@ public class RegistryAndMetricsController {
             }
         });
         return sandboxPool.metrics();
+    }
+
+    @GetMapping("/api/system/workers")
+    public WorkerRegistryService.WorkerFleetSnapshot workerFleet(
+            @RequestParam(defaultValue = "60") long staleAfterSeconds
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect worker fleet");
+            }
+        });
+        return workerRegistryService.getFleetSnapshot(staleAfterSeconds);
+    }
+
+    @PostMapping("/api/system/workers/{workerId}/drain")
+    public WorkerRegistryService.WorkerNodeView setWorkerDrain(
+            @PathVariable String workerId,
+            @RequestParam(defaultValue = "true") boolean enabled
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to toggle worker drain");
+            }
+        });
+        WorkerRegistryService.WorkerNodeView updated = workerRegistryService.setWorkerDraining(workerId, enabled);
+        auditLogService.record(
+                "system",
+                TenantContext.currentActor(),
+                "WORKER_DRAIN_CHANGED",
+                workerId,
+                Map.of("draining", enabled, "status", updated.status())
+        );
+        return updated;
     }
 
     @GetMapping("/api/system/outbox")

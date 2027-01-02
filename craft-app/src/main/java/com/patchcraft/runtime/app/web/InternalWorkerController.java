@@ -6,6 +6,7 @@ import com.patchcraft.runtime.orchestrator.entity.AgentCheckpointEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentEventEntity;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
+import com.patchcraft.runtime.orchestrator.service.WorkerRegistryService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -22,9 +23,14 @@ import java.util.Map;
 @RequestMapping("/internal")
 public class InternalWorkerController {
     private final TaskOrchestrationService orchestrationService;
+    private final WorkerRegistryService workerRegistryService;
 
-    public InternalWorkerController(TaskOrchestrationService orchestrationService) {
+    public InternalWorkerController(
+            TaskOrchestrationService orchestrationService,
+            WorkerRegistryService workerRegistryService
+    ) {
         this.orchestrationService = orchestrationService;
+        this.workerRegistryService = workerRegistryService;
     }
 
     @PostMapping("/events")
@@ -87,5 +93,15 @@ public class InternalWorkerController {
                 "status", task.getStatus().name(),
                 "cancel_requested", task.getStatus() == TaskStatus.CANCELLED
         );
+    }
+
+    /**
+     * Worker fleet registration & capacity heartbeat called periodically by Python PatchCraftRedisWorker nodes.
+     */
+    @PostMapping(value = "/workers/heartbeat", produces = MediaType.APPLICATION_JSON_VALUE)
+    public WorkerRegistryService.WorkerHeartbeatAck recordWorkerFleetHeartbeat(
+            @RequestBody WorkerRegistryService.WorkerHeartbeatRequest req
+    ) {
+        return workerRegistryService.recordHeartbeat(req);
     }
 }
