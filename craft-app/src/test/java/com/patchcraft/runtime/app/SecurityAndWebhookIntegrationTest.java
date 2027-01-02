@@ -2101,4 +2101,183 @@ class SecurityAndWebhookIntegrationTest {
             if (taskId != null) orchestrationService.cancelTask(taskId);
         }
     }
+
+    @Test
+    void flywayV12RecurringTaskSchedulesTriggerToggleAndEnforceTenantIsolation() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String t1Token = jwtTokenService.issueToken("tenant-sched-a", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String t2Token = jwtTokenService.issueToken("tenant-sched-b", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        String schedId = null;
+        String triggeredTaskId = null;
+        try {
+            // Invalid interval < 60 rejected -> 400
+            mockMvc.perform(post("/api/schedules")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"tenantId": "tenant-sched-a", "name": "too-fast", "problemStatement": "Audit", "intervalSeconds": 10}
+                                    """))
+                    .andExpect(status().isBadRequest());
+
+            MvcResult created = mockMvc.perform(post("/api/schedules")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "tenantId": "tenant-sched-a",
+                                      "name": "nightly-cve-scan",
+                                      "repoUrl": "https://github.com/org/svc",
+                                      "problemStatement": "Scan dependencies for CVEs",
+                                      "intervalSeconds": 3600,
+                                      "priority": 3,
+                                      "tags": ["cve", "nightly"]
+                                    }
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.enabled").value(true))
+                    .andExpect(jsonPath("$.runCount").value(0))
+                    .andReturn();
+            schedId = objectMapper.readTree(created.getResponse().getContentAsString()).get("scheduleId").asText();
+
+            // Cross-tenant toggle / trigger / delete blocked -> 403
+            mockMvc.perform(post("/api/schedules/{id}/trigger", schedId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(patch("/api/schedules/{id}/toggle", schedId)
+                            .param("enabled", "false")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+
+            // Owner triggers manually -> task created, runCount incremented!
+            MvcResult trig = mockMvc.perform(post("/api/schedules/{id}/trigger", schedId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.runCount").value(1))
+                    .andReturn();
+            triggeredTaskId = objectMapper.readTree(trig.getResponse().getContentAsString()).get("taskId").asText();
+            assertThat(orchestrationService.getTask(triggeredTaskId).getTagsCsv()).contains("scheduled").contains("nightly");
+
+            // Owner disables schedule
+            mockMvc.perform(patch("/api/schedules/{id}/toggle", schedId)
+                            .param("enabled", "false")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.enabled").value(false));
+        } finally {
+            if (triggeredTaskId != null) orchestrationService.cancelTask(triggeredTaskId);
+            if (schedId != null) {
+                mockMvc.perform(delete("/api/schedules/{id}", schedId)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                        .andExpect(status().isNoContent());
+            }
+        }
+    }
+
+    @Test
+    void tenantSelfServiceOutboxAndWebhookSecretRotationEnforceIsolationAndMasking() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+        String t1Token = jwtTokenService.issueToken("tenant-wh-self", "alice", Set.of("USER"), Duration.ofMinutes(5));
+        String t2Token = jwtTokenService.issueToken("tenant-wh-other", "bob", Set.of("USER"), Duration.ofMinutes(5));
+
+        try {
+            // Cross-tenant rotate & outbox list blocked -> 403
+            mockMvc.perform(post("/api/tenants/{id}/webhook-secret/rotate", "tenant-wh-self")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(get("/api/tenants/{id}/outbox", "tenant-wh-self")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isForbidden());
+
+            // Owner rotates secret -> returns whsec_... ONCE; policy & audit NEVER leak plaintext!
+            MvcResult rotRes = mockMvc.perform(post("/api/tenants/{id}/webhook-secret/rotate", "tenant-wh-self")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.tenantId").value("tenant-wh-self"))
+                    .andReturn();
+            String secret = objectMapper.readTree(rotRes.getResponse().getContentAsString()).get("webhookSigningSecret").asText();
+            assertThat(secret).startsWith("whsec_").hasSize(38);
+
+            MvcResult polRes = mockMvc.perform(get("/api/system/tenants/{id}/policy", "tenant-wh-self")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.hasCustomWebhookSecret").value(true))
+                    .andReturn();
+            assertThat(polRes.getResponse().getContentAsString()).doesNotContain(secret);
+
+            MvcResult auditRes = mockMvc.perform(get("/api/system/audit")
+                            .param("action", "WEBHOOK_SECRET_ROTATED")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                    .andReturn();
+            assertThat(auditRes.getResponse().getContentAsString()).doesNotContain(secret);
+
+            // Owner can query own outbox deliveries cleanly
+            mockMvc.perform(get("/api/tenants/{id}/outbox", "tenant-wh-self")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isOk());
+        } finally {
+            tenantPolicyService.deletePolicy("tenant-wh-self");
+        }
+    }
+
+    @Test
+    void approvalSummaryAndBatchDecisionEnforceTenantIsolationAndAudit() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String t1Token = jwtTokenService.issueToken("tenant-hitl-b", "reviewer", Set.of("USER"), Duration.ofMinutes(5));
+        String t2Token = jwtTokenService.issueToken("tenant-hitl-other", "outsider", Set.of("USER"), Duration.ofMinutes(5));
+
+        String task1 = null;
+        String task2 = null;
+        try {
+            task1 = orchestrationService.submitTask("tenant-hitl-b", "local://r1", "Need approval 1", 20_000L, null, null, null, null).getTaskId();
+            task2 = orchestrationService.submitTask("tenant-hitl-b", "local://r2", "Need approval 2", 20_000L, null, null, null, null).getTaskId();
+
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "e_appr_1", task1, 1L, 1, EventType.APPROVAL_REQUIRED, Instant.now(), null,
+                    Map.of("approval_id", "appr_batch_1", "tool_name", "bash", "command_preview", "git push", "risk_reason", "remote push")
+            ));
+            orchestrationService.ingestEvent(new AgentEvent(
+                    "e_appr_2", task2, 1L, 1, EventType.APPROVAL_REQUIRED, Instant.now(), null,
+                    Map.of("approval_id", "appr_batch_2", "tool_name", "bash", "command_preview", "rm -rf build", "risk_reason", "delete")
+            ));
+
+            // 1. Summary shows 2 pending approvals for tenant-hitl-b, 0 for outsider
+            mockMvc.perform(get("/api/approvals/summary")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.pendingCount").value(2));
+            mockMvc.perform(get("/api/approvals/summary")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.pendingCount").value(0));
+
+            // 2. Outsider batch-decision fails all items due to tenant isolation
+            mockMvc.perform(post("/api/approvals/batch-decision")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t2Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"approvalIds": ["appr_batch_1"], "approved": true, "comment": "unauthorized"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decidedCount").value(0))
+                    .andExpect(jsonPath("$.failedCount").value(1));
+
+            // 3. Owner approves both in a single batch call -> decidedCount=2, failedCount=0!
+            mockMvc.perform(post("/api/approvals/batch-decision")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + t1Token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"approvalIds": ["appr_batch_1", "appr_batch_2"], "approved": false, "comment": "batch rejected"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.decidedCount").value(2))
+                    .andExpect(jsonPath("$.failedCount").value(0));
+        } finally {
+            if (task1 != null) orchestrationService.cancelTask(task1);
+            if (task2 != null) orchestrationService.cancelTask(task2);
+        }
+    }
 }

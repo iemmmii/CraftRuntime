@@ -337,6 +337,13 @@ public class WebhookOutboxService {
         return outboxRepo.findByTaskIdOrderByCreatedAtAsc(taskId);
     }
 
+    public List<WebhookOutboxEntity> listForTasks(java.util.Collection<String> taskIds) {
+        if (taskIds == null || taskIds.isEmpty()) {
+            return List.of();
+        }
+        return outboxRepo.findTop50ByTaskIdInOrderByCreatedAtDesc(taskIds);
+    }
+
     /**
      * Operator redrive endpoint: resets a DEAD_LETTER or RETRYING outbox record back to PENDING
      * for immediate asynchronous redelivery.

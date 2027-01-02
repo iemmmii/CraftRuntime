@@ -309,6 +309,30 @@ public class RegistryAndMetricsController {
         return quotaAlertService.evaluateTenant(tenantId);
     }
 
+    @GetMapping("/api/tenants/{tenantId}/outbox")
+    public List<WebhookOutboxEntity> tenantOutboxDeliveries(@PathVariable String tenantId) {
+        TenantContext.assertTenantAccess(tenantId);
+        List<String> taskIds = orchestrationService.listTasks(tenantId).stream()
+                .map(com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity::getTaskId)
+                .toList();
+        return outboxService.listForTasks(taskIds);
+    }
+
+    @PostMapping("/api/tenants/{tenantId}/webhook-secret/rotate")
+    public TenantPolicyService.RotatedWebhookSecret rotateTenantWebhookSecret(@PathVariable String tenantId) {
+        TenantContext.assertTenantAccess(tenantId);
+        TenantPolicyService.RotatedWebhookSecret rotated = tenantPolicyService.rotateWebhookSecret(tenantId);
+        // Never write plaintext secret into audit logs!
+        auditLogService.record(
+                rotated.tenantId(),
+                TenantContext.currentActor(),
+                "WEBHOOK_SECRET_ROTATED",
+                rotated.tenantId(),
+                Map.of("secret_prefix", rotated.secretPrefix())
+        );
+        return rotated;
+    }
+
     @GetMapping("/api/system/alerts")
     public TenantQuotaAlertService.SystemOperationalAlertReport systemOperationalAlerts() {
         TenantContext.current().ifPresent(principal -> {

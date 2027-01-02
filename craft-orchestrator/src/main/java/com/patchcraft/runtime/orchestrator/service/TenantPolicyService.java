@@ -199,6 +199,34 @@ public class TenantPolicyService {
         return effective;
     }
 
+    public record RotatedWebhookSecret(
+            String tenantId,
+            String secretPrefix,
+            String webhookSigningSecret,
+            Instant rotatedAt
+    ) {}
+
+    /**
+     * Generates a new cryptographically secure `whsec_<32hex>` outbound signing secret,
+     * saves it into V10 `tenant_policy.webhook_signing_secret`, and returns plaintext ONCE.
+     */
+    @Transactional
+    public RotatedWebhookSecret rotateWebhookSecret(String tenantId) {
+        if (tenantId == null || tenantId.isBlank()) {
+            throw new IllegalArgumentException("tenantId is required");
+        }
+        byte[] rnd = new byte[16];
+        new java.security.SecureRandom().nextBytes(rnd);
+        String newSecret = "whsec_" + HexFormat.of().formatHex(rnd);
+        upsertPolicy(tenantId.trim(), new UpsertPolicyCommand(null, null, null, null, null, null, null, newSecret));
+        return new RotatedWebhookSecret(
+                tenantId.trim(),
+                newSecret.substring(0, 12) + "...",
+                newSecret,
+                Instant.now()
+        );
+    }
+
     @Transactional
     public void deletePolicy(String tenantId) {
         if (tenantId == null || tenantId.isBlank()) {

@@ -37,6 +37,8 @@ public interface WebhookOutboxRepository extends JpaRepository<WebhookOutboxEnti
 
     List<WebhookOutboxEntity> findByTaskIdOrderByCreatedAtAsc(String taskId);
 
+    List<WebhookOutboxEntity> findTop50ByTaskIdInOrderByCreatedAtDesc(Collection<String> taskIds);
+
     List<WebhookOutboxEntity> findTop20ByOrderByCreatedAtDesc();
 
     List<WebhookOutboxEntity> findByStatusOrderByCreatedAtAsc(
