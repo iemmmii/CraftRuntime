@@ -75,6 +75,8 @@ class SecurityAndWebhookIntegrationTest {
         orchestrationService.setClock(Clock.systemUTC());
         telemetryService.setClock(Clock.systemUTC());
         workerRegistryService.setClock(Clock.systemUTC());
+        outboxService.setClock(Clock.systemUTC());
+        outboxService.resetHostCircuit(null);
     }
 
     @Test
@@ -2700,5 +2702,160 @@ class SecurityAndWebhookIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalElements").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+    }
+
+    @Test
+    void capabilityAwareWorkerPlacementSelectsLeastLoadedAndOutboxHostCircuitIsolatesFailingTenants() throws Exception {
+        tenantAuthFilter.setSecurityEnabled(true);
+        String adminToken = jwtTokenService.issueToken("platform", "admin", Set.of("ADMIN"), Duration.ofMinutes(5));
+
+        try {
+            // 1. Register two matching workers with different load + one saturated worker
+            mockMvc.perform(post("/internal/workers/heartbeat")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "workerId": "w-heavy-c36",
+                                      "hostname": "pod-heavy",
+                                      "supportedModels": ["deepseek-chat"],
+                                      "capabilities": ["treesitter", "java-17"],
+                                      "maxConcurrency": 4,
+                                      "activeTasks": 3
+                                    }
+                                    """))
+                    .andExpect(status().isOk());
+
+            mockMvc.perform(post("/internal/workers/heartbeat")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "workerId": "w-light-c36",
+                                      "hostname": "pod-light",
+                                      "supportedModels": ["deepseek-chat"],
+                                      "capabilities": ["treesitter", "java-17", "lsp-diagnostics"],
+                                      "maxConcurrency": 4,
+                                      "activeTasks": 1
+                                    }
+                                    """))
+                    .andExpect(status().isOk());
+
+            mockMvc.perform(post("/internal/workers/heartbeat")
+                            .header("X-Craft-Internal-Token", "craft-internal-dev-token")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "workerId": "w-full-c36",
+                                      "hostname": "pod-full",
+                                      "supportedModels": ["deepseek-chat"],
+                                      "capabilities": ["treesitter", "java-17"],
+                                      "maxConcurrency": 2,
+                                      "activeTasks": 2
+                                    }
+                                    """))
+                    .andExpect(status().isOk());
+
+            // Least-loaded eligible worker w-light-c36 (25%) beats w-heavy-c36 (75%), while w-full-c36 is excluded!
+            mockMvc.perform(post("/api/system/workers/match")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"requiredModel": "deepseek-chat", "requiredCapabilities": ["treesitter", "java-17"]}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.matched").value(true))
+                    .andExpect(jsonPath("$.selectedWorkerId").value("w-light-c36"))
+                    .andExpect(jsonPath("$.eligibleCount").value(2));
+
+            // Unsatisfiable capability returns matched=false cleanly
+            mockMvc.perform(post("/api/system/workers/match")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"requiredModel": "deepseek-chat", "requiredCapabilities": ["gpu-h100"]}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.matched").value(false))
+                    .andExpect(jsonPath("$.eligibleCount").value(0));
+
+            // 2. Per-host Outbox Circuit Breaker trips for failing host without blocking healthy host!
+            com.sun.net.httpserver.HttpServer healthySrv = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+            java.util.concurrent.atomic.AtomicInteger healthyHits = new java.util.concurrent.atomic.AtomicInteger(0);
+            healthySrv.createContext("/ok", exchange -> {
+                healthyHits.incrementAndGet();
+                byte[] resp = "{\"ok\":true}".getBytes();
+                exchange.sendResponseHeaders(200, resp.length);
+                try (var os = exchange.getResponseBody()) { os.write(resp); }
+            });
+            healthySrv.start();
+
+            com.sun.net.httpserver.HttpServer brokenSrv = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+            java.util.concurrent.atomic.AtomicInteger brokenHits = new java.util.concurrent.atomic.AtomicInteger(0);
+            brokenSrv.createContext("/fail", exchange -> {
+                brokenHits.incrementAndGet();
+                byte[] resp = "bad gateway".getBytes();
+                exchange.sendResponseHeaders(502, resp.length);
+                try (var os = exchange.getResponseBody()) { os.write(resp); }
+            });
+            brokenSrv.start();
+
+            java.util.List<Long> createdIds = new java.util.ArrayList<>();
+            try {
+                int brokenPort = brokenSrv.getAddress().getPort();
+                int healthyPort = healthySrv.getAddress().getPort();
+                Instant base = Instant.now();
+                // Seed 4 outbox rows to brokenSrv (3rd failure trips per-host circuit -> 4th is skipped immediately!)
+                for (int i = 0; i < 4; i++) {
+                    var row = new com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity();
+                    row.setTaskId("task-cb-fail-" + i);
+                    row.setEventType("TASK_FINISHED");
+                    row.setTargetUrl("http://127.0.0.1:" + brokenPort + "/fail");
+                    row.setPayloadJson("{\"task_id\":\"task-cb-fail-" + i + "\",\"tenant_id\":\"t-bad\"}");
+                    row.setStatus(com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus.PENDING);
+                    row.setRetryCount(0);
+                    row.setMaxRetries(5);
+                    row.setCreatedAt(base.minusSeconds(20 - i));
+                    row.setNextRetryAt(base.minusSeconds(20 - i));
+                    createdIds.add(outboxRepository.save(row).getId());
+                }
+                // Seed 1 outbox row to healthySrv -> MUST deliver cleanly despite brokenSrv circuit OPEN!
+                var okRow = new com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity();
+                okRow.setTaskId("task-cb-ok-1");
+                okRow.setEventType("TASK_FINISHED");
+                okRow.setTargetUrl("http://127.0.0.1:" + healthyPort + "/ok");
+                okRow.setPayloadJson("{\"task_id\":\"task-cb-ok-1\",\"tenant_id\":\"t-good\"}");
+                okRow.setStatus(com.patchcraft.runtime.orchestrator.entity.WebhookOutboxStatus.PENDING);
+                okRow.setRetryCount(0);
+                okRow.setMaxRetries(5);
+                okRow.setCreatedAt(base.minusSeconds(5));
+                okRow.setNextRetryAt(base.minusSeconds(5));
+                createdIds.add(outboxRepository.save(okRow).getId());
+
+                int delivered = outboxService.dispatchDueBatch();
+                assertThat(delivered).isGreaterThanOrEqualTo(1);
+                assertThat(healthyHits.get()).isEqualTo(1);
+                assertThat(brokenHits.get()).isEqualTo(3); // 4th broken row skipped by per-host circuit!
+                assertThat(outboxService.getTotalHostCircuitSkips()).isGreaterThanOrEqualTo(1);
+
+                mockMvc.perform(get("/api/system/outbox/host-health")
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.totalHostCircuitSkips").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                        .andExpect(jsonPath("$.hosts[?(@.state == 'OPEN')]").isNotEmpty());
+
+                mockMvc.perform(post("/api/system/outbox/host-health/reset")
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
+                        .andExpect(status().isOk());
+            } finally {
+                healthySrv.stop(0);
+                brokenSrv.stop(0);
+                createdIds.forEach(outboxRepository::deleteById);
+            }
+        } finally {
+            try { workerRegistryService.deregisterWorker("w-heavy-c36"); } catch (Exception ignored) {}
+            try { workerRegistryService.deregisterWorker("w-light-c36"); } catch (Exception ignored) {}
+            try { workerRegistryService.deregisterWorker("w-full-c36"); } catch (Exception ignored) {}
+        }
     }
 }

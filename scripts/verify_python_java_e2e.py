@@ -1104,6 +1104,27 @@ def main() -> None:
             fs_data = fleet_snap.json()
             assert fs_data["onlineWorkers"] >= 1 and any(w["workerId"] == "e2e-worker-pod-01" for w in fs_data["workers"])
 
+            # [33/33] Capability-Aware Least-Loaded Worker Placement + Per-Host Outbox Circuit Health
+            match_ok = requests.post(
+                f"{base_url}/api/system/workers/match",
+                json={"requiredModel": "deepseek-chat", "requiredCapabilities": ["treesitter", "lsp-diagnostics"]},
+                timeout=5,
+            )
+            match_ok.raise_for_status()
+            assert match_ok.json()["matched"] is True and match_ok.json()["selectedWorkerId"] == "e2e-worker-pod-01"
+            match_miss = requests.post(
+                f"{base_url}/api/system/workers/match",
+                json={"requiredModel": "deepseek-chat", "requiredCapabilities": ["nonexistent-gpu"]},
+                timeout=5,
+            )
+            match_miss.raise_for_status()
+            assert match_miss.json()["matched"] is False
+
+            host_health = requests.get(f"{base_url}/api/system/outbox/host-health", timeout=5)
+            host_health.raise_for_status()
+            hh_data = host_health.json()
+            assert len(hh_data["hosts"]) >= 1 and any(h["state"] == "CLOSED" for h in hh_data["hosts"])
+
             drain_w = requests.post(f"{base_url}/api/system/workers/e2e-worker-pod-01/drain", params={"enabled": "true"}, timeout=5)
             drain_w.raise_for_status()
             assert drain_w.json()["status"] == "DRAINING"
@@ -1147,14 +1168,14 @@ def main() -> None:
             assert del_w.status_code == 204
 
             pool = requests.get(f"{base_url}/api/system/sandbox-pool", timeout=5).json()
-            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [32/32] E2E: {pool}"
+            assert pool["activeLeaseCount"] == 0, f"Expected zero leaked containers after [33/33] E2E: {pool}"
 
             print(
-                f"[32/32] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V14 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET E2E PASSED! "
+                f"[33/33] FULL CROSS-LANGUAGE + SIGNED OUTBOX + TIME-TRAVEL + COOP-CANCEL + AUTH/DRAIN + V5-V14 + OPENAI SSE STREAM + CHATOPS/RETRY/QUEUE + NDJSON-PYTHON-INTEROP + LINEAGE-DAG + RATELIMIT-HEADERS + WEBHOOK-PING + ADMISSION-CHECK + BATCH-SUBMIT/ESCALATE/EVENT-SEARCH + MCP-LIFECYCLE + V11-TEMPLATES + QUOTA-ALERTS + EXEC-REPORT + V12-SCHEDULES + AUDIT-SHA256 + TAG-FINOPS + ROUTE-PREVIEW + SLA-SCORECARD + V13/V14-WORKER-FLEET + SSE-TICKET + WORKER-PLACEMENT + OUTBOX-HOST-CB E2E PASSED! "
                 f"primary_task={task_id}({final_task['status']}, events={len(events)}, ndjson_py_ok={py_forensics.seq_monotonic_ok}, reg_gate_ok={ndjson_self_gate.passed}, bottleneck_grade={bottleneck_rep.cache_efficiency_grade}, lineage_nodes={lineage['totalNodes']}) | "
                 f"v8_finops(calls={ft_after_stream['totalCalls']}, cache_hit={ft_after_stream['cacheHitRatePct']}%, saved=${ft_after_stream['totalCacheSavingsUsd']:.6f}, p95={ft_after_stream['p95LatencyMs']}ms) | "
                 f"openai_stream_sse(chunks={len(sse_chunks)}, rl_rem={stream_resp.headers.get('X-RateLimit-Remaining-Requests')}) | "
-                f"v12_sched=OK v14_worker_daemon_caps=VERIFIED sse_ticket_1x=VERIFIED audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
+                f"v12_sched=OK v14_worker_placement=VERIFIED outbox_host_cb=VERIFIED sse_ticket_1x=VERIFIED audit_sha256=VERIFIED sla_grade={sla_t_data['slaGrade']} route_preview=ALLOW report_llm_calls={rep_data['llmCallCount']} | "
                 f"pool_active={pool['activeLeaseCount']} pool_warm_idle={pool['warmIdleCount']}"
             )
     finally:

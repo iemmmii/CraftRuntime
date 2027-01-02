@@ -209,6 +209,18 @@ public class RegistryAndMetricsController {
         return report;
     }
 
+    @PostMapping("/api/system/workers/match")
+    public WorkerRegistryService.WorkerPlacementDecision matchBestWorker(
+            @RequestBody(required = false) WorkerRegistryService.WorkerMatchRequest req
+    ) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to query worker placement");
+            }
+        });
+        return workerRegistryService.selectBestWorker(req);
+    }
+
     @DeleteMapping("/api/system/workers/{workerId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void deregisterWorker(@PathVariable String workerId) {
@@ -245,6 +257,33 @@ public class RegistryAndMetricsController {
             }
         });
         return outboxService.getOutboxSummary();
+    }
+
+    @GetMapping("/api/system/outbox/host-health")
+    public Map<String, Object> outboxHostHealth() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to inspect outbox host health");
+            }
+        });
+        return Map.of(
+                "totalHostCircuitSkips", outboxService.getTotalHostCircuitSkips(),
+                "hosts", outboxService.getHostCircuitHealth()
+        );
+    }
+
+    @PostMapping("/api/system/outbox/host-health/reset")
+    public Map<String, Object> resetOutboxHostHealth(@RequestParam(required = false) String hostKey) {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to reset outbox host circuit");
+            }
+        });
+        outboxService.resetHostCircuit(hostKey);
+        return Map.of(
+                "resetTarget", hostKey != null && !hostKey.isBlank() ? hostKey : "ALL",
+                "hosts", outboxService.getHostCircuitHealth()
+        );
     }
 
     @GetMapping("/api/system/events/search")

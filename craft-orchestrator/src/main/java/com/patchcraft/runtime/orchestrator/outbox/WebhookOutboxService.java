@@ -21,13 +21,17 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -42,11 +46,32 @@ public class WebhookOutboxService {
     private static final long BASE_BACKOFF_SECONDS = 5L;
     private static final long MAX_BACKOFF_SECONDS = 300L;
     private static final long PROCESSING_LEASE_SECONDS = 60L;
+    private static final int HOST_FAILURE_THRESHOLD = 3;
+    private static final long HOST_COOLDOWN_BASE_SECONDS = 30L;
+    private static final long HOST_COOLDOWN_MAX_SECONDS = 300L;
     private static final List<WebhookOutboxStatus> CLAIMABLE_STATUSES = List.of(
             WebhookOutboxStatus.PENDING,
             WebhookOutboxStatus.RETRYING,
             WebhookOutboxStatus.PROCESSING
     );
+
+    public record HostCircuitView(
+            String hostKey,
+            String state,
+            int consecutiveFailures,
+            long totalSuccesses,
+            long totalFailures,
+            Instant openUntil,
+            String lastError
+    ) {}
+
+    private static final class HostCircuitState {
+        int consecutiveFailures;
+        long totalSuccesses;
+        long totalFailures;
+        Instant openUntil;
+        String lastError;
+    }
 
     private final WebhookOutboxRepository outboxRepo;
     private final WebhookDeliveryClient deliveryClient;
@@ -55,9 +80,11 @@ public class WebhookOutboxService {
     private final TransactionTemplate requiresNewTx;
     private final String signingSecret;
     private TenantPolicyService tenantPolicyService;
+    private final ConcurrentHashMap<String, HostCircuitState> hostCircuits = new ConcurrentHashMap<>();
     private final AtomicLong totalDelivered = new AtomicLong(0);
     private final AtomicLong totalFailedAttempts = new AtomicLong(0);
     private final AtomicLong totalDeadLettered = new AtomicLong(0);
+    private final AtomicLong totalHostCircuitSkips = new AtomicLong(0);
     private Clock clock = Clock.systemUTC();
 
     public WebhookOutboxService(
@@ -137,6 +164,90 @@ public class WebhookOutboxService {
         return totalDeadLettered.get();
     }
 
+    public long getTotalHostCircuitSkips() {
+        return totalHostCircuitSkips.get();
+    }
+
+    public List<HostCircuitView> getHostCircuitHealth() {
+        Instant now = clock.instant();
+        return hostCircuits.entrySet().stream()
+                .map(entry -> {
+                    HostCircuitState st = entry.getValue();
+                    synchronized (st) {
+                        boolean open = st.openUntil != null && now.isBefore(st.openUntil);
+                        return new HostCircuitView(
+                                entry.getKey(),
+                                open ? "OPEN" : "CLOSED",
+                                st.consecutiveFailures,
+                                st.totalSuccesses,
+                                st.totalFailures,
+                                open ? st.openUntil : null,
+                                st.lastError
+                        );
+                    }
+                })
+                .sorted(Comparator.comparing(HostCircuitView::hostKey))
+                .toList();
+    }
+
+    public void resetHostCircuit(String hostKey) {
+        if (hostKey == null || hostKey.isBlank()) {
+            hostCircuits.clear();
+            return;
+        }
+        hostCircuits.remove(hostKey.trim().toLowerCase(Locale.ROOT));
+    }
+
+    static String extractHostKey(String targetUrl) {
+        try {
+            URI uri = URI.create(targetUrl);
+            if (uri.getHost() == null || uri.getHost().isBlank()) {
+                return "invalid-uri";
+            }
+            String host = uri.getHost().toLowerCase(Locale.ROOT);
+            return uri.getPort() > 0 ? host + ":" + uri.getPort() : host;
+        } catch (Exception ex) {
+            return "invalid-uri";
+        }
+    }
+
+    private boolean isHostCircuitOpen(String hostKey, Instant now) {
+        HostCircuitState st = hostCircuits.get(hostKey);
+        if (st == null) {
+            return false;
+        }
+        synchronized (st) {
+            return st.openUntil != null && now.isBefore(st.openUntil);
+        }
+    }
+
+    private void recordHostSuccess(String hostKey) {
+        HostCircuitState st = hostCircuits.computeIfAbsent(hostKey, k -> new HostCircuitState());
+        synchronized (st) {
+            st.consecutiveFailures = 0;
+            st.totalSuccesses++;
+            st.openUntil = null;
+            st.lastError = null;
+        }
+    }
+
+    private void recordHostFailure(String hostKey, Instant now, Exception ex) {
+        HostCircuitState st = hostCircuits.computeIfAbsent(hostKey, k -> new HostCircuitState());
+        synchronized (st) {
+            st.consecutiveFailures++;
+            st.totalFailures++;
+            String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+            st.lastError = msg.length() > 200 ? msg.substring(0, 200) : msg;
+            if (st.consecutiveFailures >= HOST_FAILURE_THRESHOLD) {
+                int over = Math.min(4, st.consecutiveFailures - HOST_FAILURE_THRESHOLD);
+                long cooldownSec = Math.min(HOST_COOLDOWN_MAX_SECONDS, HOST_COOLDOWN_BASE_SECONDS * (1L << over));
+                st.openUntil = now.plusSeconds(cooldownSec);
+                log.warn("Per-host webhook circuit OPEN for host={} (consecutiveFailures={}, cooldown={}s)",
+                        hostKey, st.consecutiveFailures, cooldownSec);
+            }
+        }
+    }
+
     /**
      * Participates in caller's transaction: atomic with AgentTaskEntity terminal transition.
      */
@@ -200,6 +311,11 @@ public class WebhookOutboxService {
         );
         int deliveredCount = 0;
         for (WebhookOutboxEntity item : due) {
+            String hostKey = extractHostKey(item.getTargetUrl());
+            if (isHostCircuitOpen(hostKey, now)) {
+                totalHostCircuitSkips.incrementAndGet();
+                continue; // Isolate unhealthy destination host so healthy tenants are never starved
+            }
             if (!claimRowAtomically(item, now)) {
                 continue; // Another replica already claimed this row
             }
@@ -226,10 +342,12 @@ public class WebhookOutboxService {
                         headers
                 );
                 finalizeDeliverySuccess(item, now);
+                recordHostSuccess(hostKey);
                 totalDelivered.incrementAndGet();
                 deliveredCount++;
             } catch (Exception ex) {
                 totalFailedAttempts.incrementAndGet();
+                recordHostFailure(hostKey, now, ex);
                 finalizeDeliveryFailure(item, now, ex);
             }
         }

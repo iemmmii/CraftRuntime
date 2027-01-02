@@ -138,6 +138,10 @@ public class CraftRuntimeConfig {
                             "craft.outbox.dead_lettered", outboxService, WebhookOutboxService::getTotalDeadLettered)
                     .description("Total webhook deliveries routed to DEAD_LETTER")
                     .register(registry);
+            io.micrometer.core.instrument.FunctionCounter.builder(
+                            "craft.outbox.host_circuit_skips", outboxService, WebhookOutboxService::getTotalHostCircuitSkips)
+                    .description("Total webhook deliveries skipped due to open per-host failure circuit")
+                    .register(registry);
             Gauge.builder("craft.node.draining", drainStateManager, d -> d.isDraining() ? 1.0 : 0.0)
                     .description("1 when CraftRuntime node is draining for rolling upgrade, 0 otherwise")
                     .register(registry);

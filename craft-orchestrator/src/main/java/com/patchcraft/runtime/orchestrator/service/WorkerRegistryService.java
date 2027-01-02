@@ -3,6 +3,7 @@ package com.patchcraft.runtime.orchestrator.service;
 import com.patchcraft.runtime.orchestrator.entity.WorkerNodeEntity;
 import com.patchcraft.runtime.orchestrator.lock.DistributedLeaseLock;
 import com.patchcraft.runtime.orchestrator.repository.WorkerNodeRepository;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
@@ -85,8 +86,35 @@ public class WorkerRegistryService {
             Instant reconciledAt
     ) {}
 
+    public record WorkerMatchRequest(
+            String requiredModel,
+            List<String> requiredCapabilities,
+            Long staleAfterSeconds
+    ) {}
+
+    public record WorkerCandidateScore(
+            String workerId,
+            String hostname,
+            int activeTasks,
+            int maxConcurrency,
+            double utilizationPct,
+            int availableSlots
+    ) {}
+
+    public record WorkerPlacementDecision(
+            boolean matched,
+            String selectedWorkerId,
+            String selectedHostname,
+            double selectedUtilizationPct,
+            int eligibleCount,
+            String reason,
+            List<WorkerCandidateScore> candidates
+    ) {}
+
     private final WorkerNodeRepository workerRepo;
     private final DistributedLeaseLock leaseLock;
+    private final Counter placementMatchedCounter;
+    private final Counter placementUnmatchedCounter;
     private Clock clock = Clock.systemUTC();
 
     private final AtomicInteger onlineGauge = new AtomicInteger(0);
@@ -105,6 +133,12 @@ public class WorkerRegistryService {
         this.workerRepo = workerRepo;
         this.leaseLock = leaseLock;
         if (meterRegistry != null) {
+            this.placementMatchedCounter = Counter.builder("craft.workers.placement.matched")
+                    .description("Capability-aware worker placement matches succeeded")
+                    .register(meterRegistry);
+            this.placementUnmatchedCounter = Counter.builder("craft.workers.placement.unmatched")
+                    .description("Capability-aware worker placement queries with no eligible worker")
+                    .register(meterRegistry);
             Gauge.builder("craft.workers.online", onlineGauge, AtomicInteger::get)
                     .description("Registered Python workers currently healthy and accepting tasks")
                     .register(meterRegistry);
@@ -123,6 +157,9 @@ public class WorkerRegistryService {
             Gauge.builder("craft.workers.capacity", totalCapacityGauge, AtomicInteger::get)
                     .description("Total concurrency slots advertised by online Python workers")
                     .register(meterRegistry);
+        } else {
+            this.placementMatchedCounter = null;
+            this.placementUnmatchedCounter = null;
         }
     }
 
@@ -251,6 +288,98 @@ public class WorkerRegistryService {
         }
         double util = capacity > 0 ? Math.round(((double) active / capacity) * 10_000.0) / 100.0 : 0.0;
         return new WorkerFleetSnapshot(views.size(), online, draining, stale, offline, capacity, active, util, views);
+    }
+
+    /**
+     * Least-loaded, capability-aware worker placement selector:
+     * picks the healthiest ONLINE worker with spare concurrency slots that satisfies
+     * the requested model and every required capability, minimizing cluster load skew.
+     */
+    @Transactional(readOnly = true)
+    public WorkerPlacementDecision selectBestWorker(WorkerMatchRequest req) {
+        long staleWindow = (req != null && req.staleAfterSeconds() != null && req.staleAfterSeconds() > 0)
+                ? req.staleAfterSeconds() : DEFAULT_STALE_SECONDS;
+        long offlineWindow = Math.max(staleWindow * 3L, DEFAULT_OFFLINE_SECONDS);
+        String reqModel = (req != null && req.requiredModel() != null && !req.requiredModel().isBlank())
+                ? req.requiredModel().trim().toLowerCase(Locale.ROOT) : null;
+        List<String> reqCaps = (req != null && req.requiredCapabilities() != null)
+                ? req.requiredCapabilities().stream()
+                        .filter(Objects::nonNull)
+                        .map(s -> s.trim().toLowerCase(Locale.ROOT))
+                        .filter(s -> !s.isEmpty())
+                        .distinct()
+                        .toList()
+                : List.of();
+
+        Instant now = clock.instant();
+        List<WorkerNodeEntity> all = workerRepo.findAllByOrderByLastHeartbeatAtDesc();
+        List<WorkerNodeView> eligible = new ArrayList<>();
+        for (WorkerNodeEntity e : all) {
+            WorkerNodeView v = toView(e, now, staleWindow, offlineWindow);
+            if (!"ONLINE".equals(v.status()) || v.activeTasks() >= v.maxConcurrency()) {
+                continue;
+            }
+            if (reqModel != null && v.supportedModels().stream().noneMatch(m -> m.toLowerCase(Locale.ROOT).equals(reqModel))) {
+                continue;
+            }
+            if (!reqCaps.isEmpty()) {
+                Set<String> workerCaps = new HashSet<>();
+                for (String c : v.capabilities()) {
+                    workerCaps.add(c.toLowerCase(Locale.ROOT));
+                }
+                if (!workerCaps.containsAll(reqCaps)) {
+                    continue;
+                }
+            }
+            eligible.add(v);
+        }
+
+        eligible.sort(Comparator
+                .comparingDouble((WorkerNodeView v) -> (double) v.activeTasks() / Math.max(1, v.maxConcurrency()))
+                .thenComparingInt(v -> -(v.maxConcurrency() - v.activeTasks()))
+                .thenComparingLong(WorkerNodeView::secondsSinceHeartbeat)
+                .thenComparing(WorkerNodeView::workerId));
+
+        List<WorkerCandidateScore> scored = eligible.stream()
+                .map(v -> new WorkerCandidateScore(
+                        v.workerId(),
+                        v.hostname(),
+                        v.activeTasks(),
+                        v.maxConcurrency(),
+                        Math.round(((double) v.activeTasks() / Math.max(1, v.maxConcurrency())) * 10_000.0) / 100.0,
+                        Math.max(0, v.maxConcurrency() - v.activeTasks())
+                ))
+                .toList();
+
+        if (scored.isEmpty()) {
+            if (placementUnmatchedCounter != null) {
+                placementUnmatchedCounter.increment();
+            }
+            return new WorkerPlacementDecision(
+                    false,
+                    null,
+                    null,
+                    0.0,
+                    0,
+                    "No ONLINE worker with spare capacity matches model=" + (reqModel != null ? reqModel : "*")
+                            + " capabilities=" + reqCaps,
+                    List.of()
+            );
+        }
+
+        if (placementMatchedCounter != null) {
+            placementMatchedCounter.increment();
+        }
+        WorkerCandidateScore best = scored.get(0);
+        return new WorkerPlacementDecision(
+                true,
+                best.workerId(),
+                best.hostname(),
+                best.utilizationPct(),
+                scored.size(),
+                "Selected least-loaded eligible worker (" + best.activeTasks() + "/" + best.maxConcurrency() + " active)",
+                scored
+        );
     }
 
     @Scheduled(fixedDelayString = "${craft.workers.reconcile-interval-ms:30000}")
