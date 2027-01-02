@@ -2,13 +2,16 @@ package com.patchcraft.runtime.orchestrator.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.patchcraft.runtime.common.contract.PolicyConfig;
 import com.patchcraft.runtime.common.contract.RepairVerdict;
 import com.patchcraft.runtime.common.contract.VerificationConfig;
 import com.patchcraft.runtime.common.exception.RepairReviewConflictException;
 import com.patchcraft.runtime.orchestrator.domain.RepairVerdictEvaluator;
+import com.patchcraft.runtime.orchestrator.domain.SubmitTaskCommand;
 import com.patchcraft.runtime.orchestrator.entity.AgentTaskEntity;
 import com.patchcraft.runtime.orchestrator.entity.RepairReviewEntity;
 import com.patchcraft.runtime.orchestrator.entity.TaskArtifactEntity;
+import com.patchcraft.runtime.orchestrator.entity.VerificationRunEntity;
 import com.patchcraft.runtime.orchestrator.repository.AgentTaskRepository;
 import com.patchcraft.runtime.orchestrator.repository.RepairReviewRepository;
 import com.patchcraft.runtime.orchestrator.repository.TaskArtifactRepository;
@@ -53,6 +56,10 @@ public class RepairReviewService {
             String reviewerId,
             String comment,
             boolean unverifiedOverride,
+            String revisionId,
+            String verificationRunId,
+            String followUpTaskId,
+            String followUpRunId,
             Instant createdAt
     ) {}
 
@@ -64,6 +71,9 @@ public class RepairReviewService {
             Integer preTestExitCode,
             Integer postTestExitCode,
             Integer regressionExitCode,
+            String outcomeCategory,
+            Boolean baselineReproduced,
+            String isolationMode,
             String verifierVersion,
             String environment,
             String error
@@ -93,6 +103,9 @@ public class RepairReviewService {
             String verdictReason,
             double costUsd,
             long tokenUsed,
+            String currentRevisionId,
+            String currentVerificationRunId,
+            int revisionCount,
             PatchSummaryView patch,
             VerificationEvidenceView verification,
             List<String> uncoveredRisks,
@@ -108,12 +121,24 @@ public class RepairReviewService {
             String decision,
             String expectedPatchSha256,
             String comment,
-            Boolean allowUnverifiedOverride
-    ) {}
+            Boolean allowUnverifiedOverride,
+            Boolean spawnFollowUp
+    ) {
+        public SubmitReviewCommand(
+                String decision,
+                String expectedPatchSha256,
+                String comment,
+                Boolean allowUnverifiedOverride
+        ) {
+            this(decision, expectedPatchSha256, comment, allowUnverifiedOverride, null);
+        }
+    }
 
     private final AgentTaskRepository taskRepo;
     private final TaskArtifactRepository artifactRepo;
     private final RepairReviewRepository reviewRepo;
+    private final RepairLifecycleService repairLifecycleService;
+    private final TaskOrchestrationService orchestrationService;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate requiresNewTx;
     private final TransactionTemplate readOnlyTx;
@@ -122,12 +147,16 @@ public class RepairReviewService {
             AgentTaskRepository taskRepo,
             TaskArtifactRepository artifactRepo,
             RepairReviewRepository reviewRepo,
+            RepairLifecycleService repairLifecycleService,
+            TaskOrchestrationService orchestrationService,
             ObjectMapper objectMapper,
             PlatformTransactionManager txManager
     ) {
         this.taskRepo = taskRepo;
         this.artifactRepo = artifactRepo;
         this.reviewRepo = reviewRepo;
+        this.repairLifecycleService = repairLifecycleService;
+        this.orchestrationService = orchestrationService;
         this.objectMapper = objectMapper;
         this.requiresNewTx = new TransactionTemplate(txManager);
         this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -155,16 +184,9 @@ public class RepairReviewService {
         List<String> risks = computeUncoveredRisks(task, patchView, verView, staleReview);
 
         List<ReviewEntryView> history = reviews.stream()
-                .map(r -> new ReviewEntryView(
-                        r.getReviewId(),
-                        r.getPatchSha256(),
-                        r.getDecision(),
-                        r.getReviewerId(),
-                        r.getComment(),
-                        r.isUnverifiedOverride(),
-                        r.getCreatedAt()
-                ))
+                .map(RepairReviewService::toView)
                 .toList();
+        int revCount = repairLifecycleService.listRevisions(taskId).size();
 
         return new RepairResultDetailsView(
                 task.getTaskId(),
@@ -177,6 +199,9 @@ public class RepairReviewService {
                 task.getVerdictReason(),
                 task.getCostUsd(),
                 task.getTokenUsed(),
+                task.getCurrentRevisionId(),
+                task.getCurrentVerificationRunId(),
+                revCount,
                 patchView,
                 verView,
                 risks,
@@ -223,9 +248,26 @@ public class RepairReviewService {
         }
 
         try {
-            return requiresNewTx.execute(status -> executeReviewWriteInTx(
+            ReviewWriteOutcome written = requiresNewTx.execute(status -> executeReviewWriteInTx(
                     taskId, cmd, normDecision, cleanReviewer, cleanIdem, expectedSha
             ));
+            if (written == null) {
+                throw new IllegalStateException("Review transaction returned null");
+            }
+            // F28: Actionable CHANGES_REQUESTED spawns an idempotent follow-up revision task OUTSIDE the review tx
+            // so sandbox borrowing never stalls DB connections, carrying original config + V1 context + reviewer feedback.
+            if (written.shouldSpawnFollowUpTask()) {
+                AgentTaskEntity followUp = spawnFollowUpRevisionTask(
+                        written.taskSnapshot(), written.savedReview(), written.patchSummaryText()
+                );
+                ReviewEntryView updated = requiresNewTx.execute(status -> {
+                    RepairReviewEntity r = reviewRepo.findById(written.savedReview().getReviewId()).orElseThrow();
+                    r.setFollowUpTaskId(followUp.getTaskId());
+                    return toView(reviewRepo.saveAndFlush(r));
+                });
+                return updated != null ? updated : toView(written.savedReview());
+            }
+            return toView(written.savedReview());
         } catch (DataIntegrityViolationException dupEx) {
             // Execute recovery lookup in a clean read-only transaction AFTER the failed write tx rolled back
             if (cleanIdem != null) {
@@ -237,6 +279,68 @@ public class RepairReviewService {
             }
             throw dupEx;
         }
+    }
+
+    private record ReviewWriteOutcome(
+            RepairReviewEntity savedReview,
+            AgentTaskEntity taskSnapshot,
+            String patchSummaryText,
+            boolean shouldSpawnFollowUpTask
+    ) {}
+
+    private AgentTaskEntity spawnFollowUpRevisionTask(
+            AgentTaskEntity orig,
+            RepairReviewEntity review,
+            String patchPreview
+    ) {
+        List<String> tags = new ArrayList<>(SubmitTaskCommand.parseCsvTags(orig.getTagsCsv()));
+        if (!tags.contains("review-revision") && tags.size() < 8) {
+            tags.add("review-revision");
+        }
+        StringBuilder enrichedProblem = new StringBuilder(orig.getProblemStatement());
+        enrichedProblem.append("\n\n[Human Review Feedback on Patch ")
+                .append(shortSha(review.getPatchSha256()))
+                .append(" by ").append(review.getReviewerId()).append("]\n")
+                .append(review.getComment());
+        if (patchPreview != null && !patchPreview.isBlank()) {
+            String snippet = patchPreview.length() > 2000 ? patchPreview.substring(0, 2000) + "\n...[truncated]" : patchPreview;
+            enrichedProblem.append("\n\n[Prior Candidate Patch Context]\n").append(snippet);
+        }
+
+        PolicyConfig origPolicy = null;
+        if (orig.getPolicyJson() != null && !orig.getPolicyJson().isBlank()) {
+            try {
+                origPolicy = objectMapper.readValue(orig.getPolicyJson(), PolicyConfig.class);
+            } catch (Exception ignored) {}
+        }
+
+        SubmitTaskCommand cmd = new SubmitTaskCommand(
+                orig.getTenantId(),
+                orig.getRepoUrl(),
+                enrichedProblem.toString(),
+                orig.getTokenBudget(),
+                orig.getLlmBaseUrl(),
+                orig.getRequestedModel(),
+                origPolicy,
+                orig.getCallbackUrl(),
+                "review-followup:" + review.getReviewId(),
+                orig.getPriority(),
+                tags,
+                true,
+                orig.getMaxRetries(),
+                orig.getTimeoutSeconds(),
+                orig.getBaseCommit(),
+                SubmitTaskCommand.extractVerification(orig)
+        );
+        AgentTaskEntity child = orchestrationService.submitTask(cmd);
+        requiresNewTx.executeWithoutResult(status -> {
+            AgentTaskEntity fresh = taskRepo.findById(child.getTaskId()).orElse(null);
+            if (fresh != null && fresh.getParentTaskId() == null) {
+                fresh.setParentTaskId(orig.getTaskId());
+                taskRepo.saveAndFlush(fresh);
+            }
+        });
+        return child;
     }
 
     private ReviewEntryView resolveIdempotentExisting(
@@ -262,7 +366,7 @@ public class RepairReviewService {
         return toView(existing);
     }
 
-    private ReviewEntryView executeReviewWriteInTx(
+    private ReviewWriteOutcome executeReviewWriteInTx(
             String taskId,
             SubmitReviewCommand cmd,
             String normDecision,
@@ -342,7 +446,16 @@ public class RepairReviewService {
         review.setComment(cmd.comment());
         review.setIdempotencyKey(cleanIdem);
         review.setUnverifiedOverride(unverifiedOverride);
+        review.setRevisionId(task.getCurrentRevisionId());
+        review.setVerificationRunId(task.getCurrentVerificationRunId());
         review.setCreatedAt(Instant.now());
+
+        // F28 & F34: REVERIFY_REQUESTED starts a pinned VerificationRun on current revision WITHOUT invoking LLM!
+        if ("REVERIFY_REQUESTED".equals(normDecision)) {
+            VerificationRunEntity newRun = repairLifecycleService.startReverificationRun(taskId, "REVERIFY_REQUESTED");
+            review.setFollowUpRunId(newRun.getRunId());
+            review.setVerificationRunId(newRun.getRunId());
+        }
 
         RepairReviewEntity savedReview = reviewRepo.saveAndFlush(review);
 
@@ -352,9 +465,13 @@ public class RepairReviewService {
         task.setReviewedPatchSha256(currentPatchSha.isBlank() ? null : currentPatchSha);
         task.setReviewedBy(review.getReviewerId());
         task.setReviewedAt(review.getCreatedAt());
-        taskRepo.saveAndFlush(task);
+        AgentTaskEntity savedTask = taskRepo.saveAndFlush(task);
 
-        return toView(savedReview);
+        boolean spawnFollowUp = "CHANGES_REQUESTED".equals(normDecision)
+                && (Boolean.TRUE.equals(cmd.spawnFollowUp())
+                || (cmd.spawnFollowUp() == null && savedTask.getStatus().isTerminal()));
+        String patchText = patchOpt.map(TaskArtifactEntity::getContentText).orElse("");
+        return new ReviewWriteOutcome(savedReview, savedTask, patchText, spawnFollowUp);
     }
 
     /**
@@ -375,7 +492,8 @@ public class RepairReviewService {
                     verOpt.get().getContentText(),
                     currentPatchSha,
                     false,
-                    task.getRegressionCommand()
+                    task.getRegressionCommand(),
+                    true
             ).valid();
         }
         // Empty-patch ALREADY_RESOLVED path requires verified report confirming baseline & mandatory regression
@@ -386,7 +504,8 @@ public class RepairReviewService {
                 verOpt.get().getContentText(),
                 null,
                 true,
-                task.getRegressionCommand()
+                task.getRegressionCommand(),
+                true
         ).valid();
     }
 
@@ -436,7 +555,7 @@ public class RepairReviewService {
         if (verOpt.isEmpty()) {
             return new VerificationEvidenceView(
                     false, false, task.getVerifyCommand(), task.getRegressionCommand(),
-                    null, null, null, null, null, null
+                    null, null, null, null, null, null, null, null, null
             );
         }
         TaskArtifactEntity v = verOpt.get();
@@ -445,18 +564,21 @@ public class RepairReviewService {
         Integer regrRc = null;
         String verCmd = task.getVerifyCommand();
         String regrCmd = task.getRegressionCommand();
+        String outcomeCategory = null;
+        Boolean baselineReproduced = null;
+        String isolationMode = null;
         String verVersion = null;
         String env = null;
         String err = null;
         try {
             JsonNode root = objectMapper.readTree(v.getContentText());
-            if (root.has("pre_test_exit_code") && root.get("pre_test_exit_code").isNumber()) {
+            if (root.has("pre_test_exit_code") && root.get("pre_test_exit_code").isIntegralNumber()) {
                 preRc = root.get("pre_test_exit_code").asInt();
             }
-            if (root.has("post_test_exit_code") && root.get("post_test_exit_code").isNumber()) {
+            if (root.has("post_test_exit_code") && root.get("post_test_exit_code").isIntegralNumber()) {
                 postRc = root.get("post_test_exit_code").asInt();
             }
-            if (root.has("regression_exit_code") && root.get("regression_exit_code").isNumber()) {
+            if (root.has("regression_exit_code") && root.get("regression_exit_code").isIntegralNumber()) {
                 regrRc = root.get("regression_exit_code").asInt();
             }
             if (root.hasNonNull("verify_command") && !root.get("verify_command").asText().isBlank()) {
@@ -465,13 +587,19 @@ public class RepairReviewService {
             if (root.hasNonNull("regression_command") && !root.get("regression_command").asText().isBlank()) {
                 regrCmd = root.get("regression_command").asText();
             }
+            if (root.hasNonNull("outcome_category")) outcomeCategory = root.get("outcome_category").asText();
+            if (root.has("baseline_reproduced") && root.get("baseline_reproduced").isBoolean()) {
+                baselineReproduced = root.get("baseline_reproduced").asBoolean();
+            }
+            if (root.hasNonNull("isolation_mode")) isolationMode = root.get("isolation_mode").asText();
             if (root.hasNonNull("verifier_version")) verVersion = root.get("verifier_version").asText();
             if (root.hasNonNull("environment")) env = root.get("environment").asText();
             if (root.hasNonNull("error") && !root.get("error").asText().isBlank()) err = root.get("error").asText();
         } catch (Exception ignored) {}
 
         return new VerificationEvidenceView(
-                true, v.isVerified(), verCmd, regrCmd, preRc, postRc, regrRc, verVersion, env, err
+                true, v.isVerified(), verCmd, regrCmd, preRc, postRc, regrRc,
+                outcomeCategory, baselineReproduced, isolationMode, verVersion, env, err
         );
     }
 
@@ -509,6 +637,10 @@ public class RepairReviewService {
                 r.getReviewerId(),
                 r.getComment(),
                 r.isUnverifiedOverride(),
+                r.getRevisionId(),
+                r.getVerificationRunId(),
+                r.getFollowUpTaskId(),
+                r.getFollowUpRunId(),
                 r.getCreatedAt()
         );
     }

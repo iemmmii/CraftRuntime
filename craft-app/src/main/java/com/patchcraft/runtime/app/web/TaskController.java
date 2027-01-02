@@ -16,6 +16,7 @@ import com.patchcraft.runtime.orchestrator.entity.WebhookOutboxEntity;
 import com.patchcraft.runtime.orchestrator.outbox.WebhookOutboxService;
 import com.patchcraft.runtime.orchestrator.service.AuditLogService;
 import com.patchcraft.runtime.orchestrator.service.CheckpointSummary;
+import com.patchcraft.runtime.orchestrator.service.RepairLifecycleService;
 import com.patchcraft.runtime.orchestrator.service.RepairReviewService;
 import com.patchcraft.runtime.orchestrator.service.TaskArtifactService;
 import com.patchcraft.runtime.orchestrator.service.TaskOrchestrationService;
@@ -45,6 +46,7 @@ public class TaskController {
     private final SseTicketService sseTicketService;
     private final TaskArtifactService artifactService;
     private final RepairReviewService repairReviewService;
+    private final RepairLifecycleService repairLifecycleService;
 
     public TaskController(
             TaskOrchestrationService orchestrationService,
@@ -56,7 +58,8 @@ public class TaskController {
             TaskTemplateService templateService,
             SseTicketService sseTicketService,
             TaskArtifactService artifactService,
-            RepairReviewService repairReviewService
+            RepairReviewService repairReviewService,
+            RepairLifecycleService repairLifecycleService
     ) {
         this.orchestrationService = orchestrationService;
         this.budgetTracker = budgetTracker;
@@ -68,6 +71,7 @@ public class TaskController {
         this.sseTicketService = sseTicketService;
         this.artifactService = artifactService;
         this.repairReviewService = repairReviewService;
+        this.repairLifecycleService = repairLifecycleService;
     }
 
     public record SubmitTaskRequest(
@@ -478,11 +482,12 @@ public class TaskController {
             @NotBlank String decision,
             String expectedPatchSha256,
             String comment,
-            Boolean allowUnverifiedOverride
+            Boolean allowUnverifiedOverride,
+            Boolean spawnFollowUp
     ) {}
 
     /**
-     * Version-pinned, idempotent, optimistic-locked human review decision on a repair deliverable (§3.2).
+     * Version-pinned, idempotent, optimistic-locked human review decision on a repair deliverable (§3.2, F28).
      */
     @PostMapping("/{taskId}/review")
     @ResponseStatus(HttpStatus.CREATED)
@@ -500,7 +505,8 @@ public class TaskController {
                         req.decision(),
                         req.expectedPatchSha256(),
                         req.comment(),
-                        req.allowUnverifiedOverride()
+                        req.allowUnverifiedOverride(),
+                        req.spawnFollowUp()
                 ),
                 reviewer,
                 idempotencyKey
@@ -518,6 +524,38 @@ public class TaskController {
                 )
         );
         return saved;
+    }
+
+    /** Lists all immutable candidate patch revisions (V1, V2, ...) with V1->V2 deltas and scoped runs (F40). */
+    @GetMapping("/{taskId}/revisions")
+    public List<RepairLifecycleService.RepairRevisionView> listRepairRevisions(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return repairLifecycleService.listRevisions(taskId);
+    }
+
+    /** Downloads the exact immutable unified diff for a specific historical revision V1, V2, ... (F40). */
+    @GetMapping("/{taskId}/revisions/{revisionNo}/download")
+    public org.springframework.http.ResponseEntity<String> downloadRepairRevision(
+            @PathVariable String taskId,
+            @PathVariable int revisionNo
+    ) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        var rev = repairLifecycleService.requireRevision(taskId, revisionNo);
+        return org.springframework.http.ResponseEntity.ok()
+                .header("X-Craft-Artifact-Sha256", rev.getPatchSha256())
+                .header("X-Craft-Revision-No", String.valueOf(rev.getRevisionNo()))
+                .header("X-Craft-Revision-Id", rev.getRevisionId())
+                .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"v" + rev.getRevisionNo() + "_" + rev.getFilename() + "\"")
+                .contentType(org.springframework.http.MediaType.parseMediaType("text/x-diff; charset=utf-8"))
+                .body(rev.getPatchText());
+    }
+
+    /** Lists all scoped verification runs (active + archived stale runs) for audit traceability (F34). */
+    @GetMapping("/{taskId}/verification-runs")
+    public List<RepairLifecycleService.VerificationRunView> listVerificationRuns(@PathVariable String taskId) {
+        TenantContext.assertTenantAccess(orchestrationService.getTask(taskId).getTenantId());
+        return repairLifecycleService.listVerificationRuns(taskId);
     }
 
     public record SaveTaskAsTemplateRequest(String name, String description, Boolean globalShared) {}

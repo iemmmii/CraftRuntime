@@ -436,25 +436,108 @@ public class TaskOrchestrationService {
             throw borrowEx;
         }
 
-        AgentTaskEntity runningTask = requiresNewTx.execute(status -> {
+        record PreparedStart(AgentTaskEntity task, TaskCommand command) {}
+
+        PreparedStart preparedStart = requiresNewTx.execute(status -> {
             AgentTaskEntity t = requireTask(taskId);
             transition(t, TaskStatus.ALLOCATING);
             t.setContainerId(lease.containerId());
             t.setExecutionEpoch(t.getExecutionEpoch() + 1L);
             transition(t, TaskStatus.RUNNING);
-            return taskRepo.saveAndFlush(t);
+            TaskCommand startCmd = buildStartCommand(t, lease.containerId());
+            t.setPendingCommandId("cmd_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+            t.setPendingCommandType(CommandType.START.name());
+            t.setPendingCommandJson(toJson(startCmd));
+            t.setDispatchStatus("PENDING");
+            t.setDispatchAttempts(0);
+            t.setLastDispatchError(null);
+            return new PreparedStart(taskRepo.saveAndFlush(t), startCmd);
         });
 
-        AgentTaskEntity effectiveTask = runningTask != null ? runningTask : claimed;
-        TaskCommand startCmd = buildStartCommand(effectiveTask, lease.containerId());
+        AgentTaskEntity effectiveTask = preparedStart != null ? preparedStart.task() : claimed;
+        TaskCommand startCmd = preparedStart != null ? preparedStart.command() : buildStartCommand(effectiveTask, lease.containerId());
+        return dispatchCommandWithRecoveryTracking(effectiveTask, startCmd);
+    }
+
+    /**
+     * Dispatches a committed START/RESUME command strictly AFTER DB commit and records outcome (`DISPATCHED` vs `FAILED`).
+     * On transient broker/Redis outage, preserves original task state, checkpoint, approval decision, and serialized
+     * command JSON so {@link #retryPendingCommandDispatches()} reliably redelivers the exact original command even when
+     * `maxRetries == 0` (D2; F35-F36).
+     */
+    private AgentTaskEntity dispatchCommandWithRecoveryTracking(AgentTaskEntity task, TaskCommand cmd) {
+        Instant attemptAt = clock.instant();
         try {
-            commandDispatcher.dispatch(startCmd);
+            commandDispatcher.dispatch(cmd);
+            return requiresNewTx.execute(status -> {
+                AgentTaskEntity fresh = requireTask(task.getTaskId());
+                fresh.setDispatchStatus("DISPATCHED");
+                fresh.setDispatchAttempts(fresh.getDispatchAttempts() + 1);
+                fresh.setLastDispatchAt(attemptAt);
+                fresh.setLastDispatchError(null);
+                return taskRepo.saveAndFlush(fresh);
+            });
         } catch (RuntimeException dispatchEx) {
-            sandboxPool.release(lease.containerId(), false);
-            markTaskFailedOutOfTx(taskId);
-            throw dispatchEx;
+            String errMsg = truncate(dispatchEx.getMessage() != null ? dispatchEx.getMessage() : dispatchEx.getClass().getSimpleName(), 500);
+            return requiresNewTx.execute(status -> {
+                AgentTaskEntity fresh = requireTask(task.getTaskId());
+                fresh.setDispatchStatus("FAILED");
+                fresh.setDispatchAttempts(fresh.getDispatchAttempts() + 1);
+                fresh.setLastDispatchAt(attemptAt);
+                fresh.setLastDispatchError(errMsg);
+                return taskRepo.saveAndFlush(fresh);
+            });
         }
-        return effectiveTask;
+    }
+
+    @Scheduled(fixedDelayString = "${craft.dispatch.retry-interval-ms:15000}")
+    public void scheduledRetryPendingCommandDispatches() {
+        leaseLock.runWithLease(
+                "craft:lock:command-dispatch-retry",
+                Duration.ofSeconds(12),
+                this::retryPendingCommandDispatches
+        );
+    }
+
+    /**
+     * Leader-elected & admin-callable recovery sweep redelivering exact persisted START/RESUME commands whose
+     * post-commit dispatch failed or crashed mid-flight, preserving original checkpoint & approval decision even when
+     * `maxRetries == 0` (F35-F36). Once `DISPATCHED`, commands are never re-sent.
+     */
+    public int retryPendingCommandDispatches() {
+        List<AgentTaskEntity> pending = readOnlyTx.execute(
+                s -> taskRepo.findByDispatchStatusInAndStatusInAndDispatchAttemptsLessThan(
+                        List.of("PENDING", "FAILED"),
+                        List.of(TaskStatus.RUNNING, TaskStatus.RESUMING),
+                        5
+                ));
+        if (pending == null || pending.isEmpty()) {
+            return 0;
+        }
+        int recovered = 0;
+        for (AgentTaskEntity candidate : pending) {
+            if (candidate.getPendingCommandJson() == null || candidate.getPendingCommandJson().isBlank()) {
+                continue;
+            }
+            TaskCommand cmd;
+            try {
+                cmd = objectMapper.readValue(candidate.getPendingCommandJson(), TaskCommand.class);
+            } catch (Exception parseEx) {
+                requiresNewTx.executeWithoutResult(status -> {
+                    AgentTaskEntity fresh = requireTask(candidate.getTaskId());
+                    fresh.setDispatchStatus("FAILED");
+                    fresh.setDispatchAttempts(5);
+                    fresh.setLastDispatchError("Corrupt pending_command_json: " + truncate(parseEx.getMessage(), 300));
+                    taskRepo.saveAndFlush(fresh);
+                });
+                continue;
+            }
+            AgentTaskEntity after = dispatchCommandWithRecoveryTracking(candidate, cmd);
+            if (after != null && "DISPATCHED".equals(after.getDispatchStatus())) {
+                recovered++;
+            }
+        }
+        return recovered;
     }
 
     public record ExecutionLease(String taskId, String workerId, long executionEpoch, String status, long lastSeqId) {}
@@ -767,7 +850,7 @@ public class TaskOrchestrationService {
      * phantom commands on rollback (ARCHITECTURE_REVIEW §3.3).
      */
     public ApprovalRequestEntity submitApprovalDecision(String approvalId, ApprovalDecision decision) {
-        record CommittedApproval(ApprovalRequestEntity request, TaskCommand resumeCommand) {}
+        record CommittedApproval(ApprovalRequestEntity request, AgentTaskEntity task, TaskCommand resumeCommand) {}
 
         CommittedApproval committed = requiresNewTx.execute(status -> {
             ApprovalRequestEntity req = approvalRepo.findById(approvalId)
@@ -787,13 +870,19 @@ public class TaskOrchestrationService {
 
             transition(task, TaskStatus.RESUMING);
             task.setExecutionEpoch(task.getExecutionEpoch() + 1L);
+            TaskCommand resumeCmd = buildResumeCommand(task, task.getContainerId(), savedReq.getCheckpointId(), decision);
+            task.setPendingCommandId("cmd_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+            task.setPendingCommandType(CommandType.RESUME.name());
+            task.setPendingCommandJson(toJson(resumeCmd));
+            task.setDispatchStatus("PENDING");
+            task.setDispatchAttempts(0);
+            task.setLastDispatchError(null);
             AgentTaskEntity savedTask = taskRepo.saveAndFlush(task);
 
-            TaskCommand resumeCmd = buildResumeCommand(savedTask, savedTask.getContainerId(), savedReq.getCheckpointId(), decision);
-            return new CommittedApproval(savedReq, resumeCmd);
+            return new CommittedApproval(savedReq, savedTask, resumeCmd);
         });
 
-        commandDispatcher.dispatch(committed.resumeCommand());
+        dispatchCommandWithRecoveryTracking(committed.task(), committed.resumeCommand());
         return committed.request();
     }
 

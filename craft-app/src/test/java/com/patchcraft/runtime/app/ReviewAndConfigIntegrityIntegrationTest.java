@@ -232,7 +232,7 @@ class ReviewAndConfigIntegrityIntegrationTest {
                 .andExpect(status().isCreated())
                 .andReturn();
         String taskId = objectMapper.readTree(created.getResponse().getContentAsString()).get("taskId").asText();
-
+        try {
         // 1. Upload V1 patch + valid V1 verification report + finish task -> task.repairVerdict = VERIFIED
         String patchV1 = "diff --git a/Order.java b/Order.java\n--- a/Order.java\n+++ b/Order.java\n@@ -1 +1 @@\n-old\n+v1\n";
         var p1 = artifactService.saveArtifact(
@@ -332,7 +332,7 @@ class ReviewAndConfigIntegrityIntegrationTest {
                         false, "base_f23_1111", shaV1
                 ),
                 null, null
-        )).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Stale verification report patch_sha256 mismatch");
+        )).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("patch_sha256 mismatch");
 
         assertThat(artifactService.requireArtifact(taskId, "PATCH").isVerified()).isTrue();
         assertThat(artifactService.requireArtifact(taskId, "VERIFICATION_REPORT").isVerified()).isTrue();
@@ -379,7 +379,9 @@ class ReviewAndConfigIntegrityIntegrationTest {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.decision").value("ACCEPTED"));
 
-        orchestrationService.cancelTask(taskId);
+        } finally {
+            try { orchestrationService.cancelTask(taskId); } catch (RuntimeException ignored) {}
+        }
     }
 
     private static void assertSameEffectiveConfig(AgentTaskEntity expected, AgentTaskEntity actual) {

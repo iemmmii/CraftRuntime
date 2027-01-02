@@ -115,13 +115,15 @@ public final class RepairVerdictEvaluator {
         }
 
         // 4. TASK_FINISHED evaluation based on concrete persisted evidence
+        boolean strictMode = VerificationConfig.MODE_STRICT_TESTS.equals(mode);
         if (hasNonEmptyPatch) {
             if (patchVerified && reportVerified) {
                 EvidenceCheckResult evidenceCheck = validateReportEvidence(
                         verificationReport.get().getContentText(),
                         patchArtifact.get().getSha256Checksum(),
                         false,
-                        requiredRegressionCommand
+                        requiredRegressionCommand,
+                        strictMode
                 );
                 if (evidenceCheck.valid()) {
                     return new VerdictDecision(
@@ -134,7 +136,7 @@ public final class RepairVerdictEvaluator {
                         evidenceCheck.failureReason()
                 );
             }
-            if (VerificationConfig.MODE_STRICT_TESTS.equals(mode)) {
+            if (strictMode) {
                 return new VerdictDecision(
                         RepairVerdict.VERIFICATION_FAILED,
                         "STRICT_TESTS policy requires a verified report bound to patch "
@@ -154,7 +156,8 @@ public final class RepairVerdictEvaluator {
                     verificationReport.get().getContentText(),
                     null,
                     true,
-                    requiredRegressionCommand
+                    requiredRegressionCommand,
+                    strictMode
             );
             if (evidenceCheck.valid()) {
                 return new VerdictDecision(
@@ -164,7 +167,7 @@ public final class RepairVerdictEvaluator {
             }
             return new VerdictDecision(RepairVerdict.VERIFICATION_FAILED, evidenceCheck.failureReason());
         }
-        if (VerificationConfig.MODE_STRICT_TESTS.equals(mode)) {
+        if (strictMode) {
             return new VerdictDecision(
                     RepairVerdict.NO_CHANGES,
                     "No code changes produced and no passing baseline verification report proves issue is already resolved"
@@ -176,19 +179,30 @@ public final class RepairVerdictEvaluator {
         );
     }
 
-    /**
-     * Independently inspects raw JSON evidence inside a VERIFICATION_REPORT so Java enforces strict
-     * bug-fix semantics even if a client/worker claims `verified=true` (F25 & F26):
-     * - Non-empty patch: rejects baseline-already-passing (`pre_test_exit_code == 0`), baseline env/timeout
-     *   errors (`124`, `5`, `127`, `9009`, `ENV_ERROR`), `baseline_reproduced == false`, `post_test_exit_code != 0`,
-     *   bound `patch_sha256` mismatch, and failed/missing mandatory regression execution.
-     * - Empty patch (`alreadyResolvedPath == true`): requires `already_resolved == true` and passing mandatory regression.
-     */
     public static EvidenceCheckResult validateReportEvidence(
             String reportJsonText,
             String expectedPatchSha256,
             boolean alreadyResolvedPath,
             String requiredRegressionCommand
+    ) {
+        return validateReportEvidence(reportJsonText, expectedPatchSha256, alreadyResolvedPath, requiredRegressionCommand, true);
+    }
+
+    /**
+     * Independently inspects raw JSON evidence inside a VERIFICATION_REPORT so Java enforces strict
+     * bug-fix semantics even if a client/worker claims `verified=true` (F25, F26, F32):
+     * - Under `strictMode=true`: requires valid JSON object, exact integral exit codes (never missing or string-typed),
+     *   bound `patch_sha256`, baseline failure reproduction (`pre_test_exit_code` non-zero & non-env),
+     *   `post_test_exit_code == 0`, valid `outcome_category`, and mandatory `regression_exit_code == 0` when configured.
+     * - Under `strictMode=false` (`OPTIONAL`): still rejects explicit contradictions (e.g. `verified=false`,
+     *   `pre_test_exit_code=0/124`, `post_test_exit_code!=0`, failed regression) while tolerating legacy minimal reports.
+     */
+    public static EvidenceCheckResult validateReportEvidence(
+            String reportJsonText,
+            String expectedPatchSha256,
+            boolean alreadyResolvedPath,
+            String requiredRegressionCommand,
+            boolean strictMode
     ) {
         if (reportJsonText == null || reportJsonText.isBlank()) {
             return EvidenceCheckResult.fail("Verification report body is empty");
@@ -197,9 +211,8 @@ public final class RepairVerdictEvaluator {
         try {
             root = JSON.readTree(reportJsonText);
         } catch (Exception ex) {
-            // Legacy non-JSON report cannot prove structured evidence when required regression is present
-            if (requiredRegressionCommand != null && !requiredRegressionCommand.isBlank()) {
-                return EvidenceCheckResult.fail("Non-JSON verification report lacks mandatory regression evidence");
+            if (strictMode || (requiredRegressionCommand != null && !requiredRegressionCommand.isBlank())) {
+                return EvidenceCheckResult.fail("STRICT_TESTS requires structured JSON verification report evidence (F32)");
             }
             return EvidenceCheckResult.ok();
         }
@@ -207,8 +220,8 @@ public final class RepairVerdictEvaluator {
             return EvidenceCheckResult.fail("Verification report JSON must be an object");
         }
 
-        if (root.has("verified") && root.get("verified").isBoolean() && !root.get("verified").asBoolean()) {
-            return EvidenceCheckResult.fail("Verification report body declares verified=false");
+        if (root.has("verified") && (!root.get("verified").isBoolean() || !root.get("verified").asBoolean())) {
+            return EvidenceCheckResult.fail("Verification report body declares verified!=true");
         }
 
         String outcomeCategory = root.path("outcome_category").asText("").trim().toUpperCase(Locale.ROOT);
@@ -219,6 +232,9 @@ public final class RepairVerdictEvaluator {
         if (!alreadyResolvedPath) {
             if (expectedPatchSha256 != null && !expectedPatchSha256.isBlank()) {
                 String bodySha = extractPatchSha(root);
+                if (strictMode && (bodySha == null || bodySha.isBlank())) {
+                    return EvidenceCheckResult.fail("STRICT_TESTS report missing required patch_sha256 binding (F32)");
+                }
                 if (bodySha != null && !bodySha.equalsIgnoreCase(expectedPatchSha256)) {
                     return EvidenceCheckResult.fail(
                             "Verification report patch_sha256 (" + shortSha(bodySha)
@@ -226,12 +242,26 @@ public final class RepairVerdictEvaluator {
                     );
                 }
             }
-            if (root.has("baseline_reproduced") && root.get("baseline_reproduced").isBoolean()
-                    && !root.get("baseline_reproduced").asBoolean()) {
-                return EvidenceCheckResult.fail("Baseline failure was not reproduced before applying patch (baseline_reproduced=false)");
+            if (root.has("baseline_reproduced") && !root.get("baseline_reproduced").isNull()) {
+                if (!root.get("baseline_reproduced").isBoolean()) {
+                    return EvidenceCheckResult.fail("Verification report baseline_reproduced must be boolean (F32)");
+                }
+                if (!root.get("baseline_reproduced").asBoolean()) {
+                    return EvidenceCheckResult.fail("Baseline failure was not reproduced before applying patch (baseline_reproduced=false)");
+                }
             }
-            if (root.has("pre_test_exit_code") && root.get("pre_test_exit_code").isNumber()) {
-                int preRc = root.get("pre_test_exit_code").asInt();
+
+            // pre_test_exit_code validation: REQUIRED integral number in STRICT_TESTS (F32)
+            JsonNode preNode = root.get("pre_test_exit_code");
+            if (preNode == null || preNode.isNull()) {
+                if (strictMode) {
+                    return EvidenceCheckResult.fail("STRICT_TESTS report missing required integer pre_test_exit_code (F32)");
+                }
+            } else {
+                if (!preNode.isIntegralNumber()) {
+                    return EvidenceCheckResult.fail("Verification report pre_test_exit_code must be an integer (F32)");
+                }
+                int preRc = preNode.asInt();
                 if (preRc == 0) {
                     return EvidenceCheckResult.fail(
                             "Baseline target test already exited 0 before applying patch; defect reproduction not proven (F25)"
@@ -243,8 +273,18 @@ public final class RepairVerdictEvaluator {
                     );
                 }
             }
-            if (root.has("post_test_exit_code") && root.get("post_test_exit_code").isNumber()) {
-                int postRc = root.get("post_test_exit_code").asInt();
+
+            // post_test_exit_code validation: REQUIRED integral 0 in STRICT_TESTS (F32)
+            JsonNode postNode = root.get("post_test_exit_code");
+            if (postNode == null || postNode.isNull()) {
+                if (strictMode) {
+                    return EvidenceCheckResult.fail("STRICT_TESTS report missing required integer post_test_exit_code (F32)");
+                }
+            } else {
+                if (!postNode.isIntegralNumber()) {
+                    return EvidenceCheckResult.fail("Verification report post_test_exit_code must be an integer (F32)");
+                }
+                int postRc = postNode.asInt();
                 if (postRc != 0) {
                     return EvidenceCheckResult.fail("Post-patch target verification exited " + postRc);
                 }
@@ -255,15 +295,25 @@ public final class RepairVerdictEvaluator {
             if (!declaredAlready) {
                 return EvidenceCheckResult.fail("Report does not attest already_resolved=true for empty-diff resolution");
             }
-            if (root.has("pre_test_exit_code") && root.get("pre_test_exit_code").isNumber()
-                    && root.get("pre_test_exit_code").asInt() != 0) {
-                return EvidenceCheckResult.fail("Baseline test did not exit 0 for ALREADY_RESOLVED");
+            JsonNode preNode = root.get("pre_test_exit_code");
+            if (preNode == null || preNode.isNull()) {
+                if (strictMode) {
+                    return EvidenceCheckResult.fail("STRICT_TESTS ALREADY_RESOLVED report missing required integer pre_test_exit_code=0 (F32)");
+                }
+            } else {
+                if (!preNode.isIntegralNumber() || preNode.asInt() != 0) {
+                    return EvidenceCheckResult.fail("Baseline test did not exit with integer 0 for ALREADY_RESOLVED");
+                }
             }
         }
 
-        // Regression check: if report ran regression and it failed, ALWAYS reject; if task requires regression, require exit code 0!
-        if (root.has("regression_exit_code") && root.get("regression_exit_code").isNumber()) {
-            int regrRc = root.get("regression_exit_code").asInt();
+        // Regression check: if present must be integral 0; if task requires regression, MUST be present & 0!
+        JsonNode regrNode = root.get("regression_exit_code");
+        if (regrNode != null && !regrNode.isNull()) {
+            if (!regrNode.isIntegralNumber()) {
+                return EvidenceCheckResult.fail("Verification report regression_exit_code must be an integer (F32)");
+            }
+            int regrRc = regrNode.asInt();
             if (regrRc != 0) {
                 return EvidenceCheckResult.fail("Regression test suite failed with exit code " + regrRc + " (F26)");
             }

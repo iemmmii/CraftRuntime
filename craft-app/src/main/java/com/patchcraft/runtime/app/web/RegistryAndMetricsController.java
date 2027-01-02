@@ -843,4 +843,16 @@ public class RegistryAndMetricsController {
         );
         return revoked;
     }
+
+    /** Admin trigger to redeliver pending/failed post-commit START/RESUME commands (D2; F35-F36). */
+    @PostMapping("/api/system/dispatch/retry-pending")
+    public Map<String, Object> retryPendingCommandDispatches() {
+        TenantContext.current().ifPresent(principal -> {
+            if (!principal.isAdmin()) {
+                throw new TenantContext.TenantAccessDeniedException("Admin role required to retry pending command dispatches");
+            }
+        });
+        int recovered = orchestrationService.retryPendingCommandDispatches();
+        return Map.of("recovered", recovered);
+    }
 }

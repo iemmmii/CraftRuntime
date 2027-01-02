@@ -37,6 +37,18 @@ public class RepairReviewEntity {
     @Column(name = "unverified_override", nullable = false)
     private boolean unverifiedOverride;
 
+    @Column(name = "revision_id", length = 64)
+    private String revisionId;
+
+    @Column(name = "verification_run_id", length = 64)
+    private String verificationRunId;
+
+    @Column(name = "follow_up_task_id", length = 64)
+    private String followUpTaskId;
+
+    @Column(name = "follow_up_run_id", length = 64)
+    private String followUpRunId;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -65,6 +77,14 @@ public class RepairReviewEntity {
     public void setIdempotencyKey(String idempotencyKey) { this.idempotencyKey = idempotencyKey; }
     public boolean isUnverifiedOverride() { return unverifiedOverride; }
     public void setUnverifiedOverride(boolean unverifiedOverride) { this.unverifiedOverride = unverifiedOverride; }
+    public String getRevisionId() { return revisionId; }
+    public void setRevisionId(String revisionId) { this.revisionId = revisionId; }
+    public String getVerificationRunId() { return verificationRunId; }
+    public void setVerificationRunId(String verificationRunId) { this.verificationRunId = verificationRunId; }
+    public String getFollowUpTaskId() { return followUpTaskId; }
+    public void setFollowUpTaskId(String followUpTaskId) { this.followUpTaskId = followUpTaskId; }
+    public String getFollowUpRunId() { return followUpRunId; }
+    public void setFollowUpRunId(String followUpRunId) { this.followUpRunId = followUpRunId; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
 }

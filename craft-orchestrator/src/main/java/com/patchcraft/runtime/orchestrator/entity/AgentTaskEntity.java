@@ -128,6 +128,33 @@ public class AgentTaskEntity {
     @Column(name = "reviewed_at")
     private Instant reviewedAt;
 
+    @Column(name = "current_revision_id", length = 64)
+    private String currentRevisionId;
+
+    @Column(name = "current_verification_run_id", length = 64)
+    private String currentVerificationRunId;
+
+    @Column(name = "pending_command_id", length = 64)
+    private String pendingCommandId;
+
+    @Column(name = "pending_command_type", length = 32)
+    private String pendingCommandType;
+
+    @Column(name = "pending_command_json", columnDefinition = "TEXT")
+    private String pendingCommandJson;
+
+    @Column(name = "dispatch_status", nullable = false, length = 32)
+    private String dispatchStatus = "DISPATCHED";
+
+    @Column(name = "dispatch_attempts", nullable = false)
+    private int dispatchAttempts = 0;
+
+    @Column(name = "last_dispatch_at")
+    private Instant lastDispatchAt;
+
+    @Column(name = "last_dispatch_error", length = 512)
+    private String lastDispatchError;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -220,6 +247,24 @@ public class AgentTaskEntity {
     public void setReviewedBy(String reviewedBy) { this.reviewedBy = reviewedBy; }
     public Instant getReviewedAt() { return reviewedAt; }
     public void setReviewedAt(Instant reviewedAt) { this.reviewedAt = reviewedAt; }
+    public String getCurrentRevisionId() { return currentRevisionId; }
+    public void setCurrentRevisionId(String currentRevisionId) { this.currentRevisionId = currentRevisionId; }
+    public String getCurrentVerificationRunId() { return currentVerificationRunId; }
+    public void setCurrentVerificationRunId(String currentVerificationRunId) { this.currentVerificationRunId = currentVerificationRunId; }
+    public String getPendingCommandId() { return pendingCommandId; }
+    public void setPendingCommandId(String pendingCommandId) { this.pendingCommandId = pendingCommandId; }
+    public String getPendingCommandType() { return pendingCommandType; }
+    public void setPendingCommandType(String pendingCommandType) { this.pendingCommandType = pendingCommandType; }
+    public String getPendingCommandJson() { return pendingCommandJson; }
+    public void setPendingCommandJson(String pendingCommandJson) { this.pendingCommandJson = pendingCommandJson; }
+    public String getDispatchStatus() { return dispatchStatus; }
+    public void setDispatchStatus(String dispatchStatus) { this.dispatchStatus = dispatchStatus; }
+    public int getDispatchAttempts() { return dispatchAttempts; }
+    public void setDispatchAttempts(int dispatchAttempts) { this.dispatchAttempts = dispatchAttempts; }
+    public Instant getLastDispatchAt() { return lastDispatchAt; }
+    public void setLastDispatchAt(Instant lastDispatchAt) { this.lastDispatchAt = lastDispatchAt; }
+    public String getLastDispatchError() { return lastDispatchError; }
+    public void setLastDispatchError(String lastDispatchError) { this.lastDispatchError = lastDispatchError; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
